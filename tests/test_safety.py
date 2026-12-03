@@ -1,11 +1,17 @@
-import contextlib,hashlib,importlib.util,io,json,subprocess,tempfile,unittest
+import contextlib,hashlib,importlib.util,io,json,subprocess,tarfile,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 def load(name):
  spec=importlib.util.spec_from_file_location(name,ROOT/'scripts'/(name+'.py'));m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
-driver=load('driver');package=load('package');privacy=load('privacy_audit')
+driver=load('driver');package=load('package');privacy=load('privacy_audit');validator=load('validate_package')
 class Safety(unittest.TestCase):
+ def test_archive_relative_symlink_permissions(self):
+  member=tarfile.TarInfo('./opt/driver/link');member.type=tarfile.SYMTYPE;member.linkname='file';member.mode=0o777;member.uid=member.gid=0;member.uname=member.gname='root'
+  validator.check_member(member)
+ def test_archive_regular_file_permissions(self):
+  member=tarfile.TarInfo('./opt/driver/file');member.mode=0o666;member.uid=member.gid=0;member.uname=member.gname='root'
+  with self.assertRaises(RuntimeError):validator.check_member(member)
  def test_grub_rejects_injection(self):
   for value in ['invalid whitespace','bad;reboot','bad\nline']:
    with self.assertRaises(RuntimeError):driver.grub_entry(value,'abcdef12','/boot/kernel','/boot/image')

@@ -72,7 +72,7 @@ def build(payload,output):
   # Audit the entire expanded package, including binaries, before archive creation.
   subprocess.run(['python3',str(ROOT/'scripts/privacy_audit.py'),str(stage)],check=True)
   dest=output/f'gf117-nvidia390_{VERSION}_amd64.deb'
-  subprocess.run(['dpkg-deb','--root-owner-group','-Zxz','-z6','--build',str(stage),str(dest)],check=True,env=dict(os.environ,SOURCE_DATE_EPOCH='1796256000',XZ_DEFAULTS='-T2'))
+  subprocess.run(['dpkg-deb','--root-owner-group','--threads-max=2','-Zxz','-z3','--build',str(stage),str(dest)],check=True,env=dict(os.environ,SOURCE_DATE_EPOCH='1796256000',XZ_DEFAULTS='-T2'))
   (output/(dest.name+'.sha256')).write_text(sha(dest)+'  '+dest.name+'\n')
   (output/'module-equivalence.json').write_text(json.dumps(comparison,indent=2)+'\n')
   print('Built '+str(dest))

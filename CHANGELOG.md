@@ -11,5 +11,5 @@
 - Exclude development autologin, autoresume, raw evidence and machine boot images.
 - Strip debug-only sections with allocated-section comparison and audit both
   source and extracted package for private identifiers and credentials.
-- Document aggregate hardware tests,11 installer/safety tests, reproduction,
+- Document aggregate hardware tests,13 installer/safety tests, reproduction,
   license boundaries and limitations, including no complete103°C GPU pause.

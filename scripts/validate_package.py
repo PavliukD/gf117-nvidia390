@@ -4,20 +4,22 @@ import argparse,hashlib,json,subprocess,tarfile,tempfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def check_member(member):
+ path=Path(member.name)
+ if path.is_absolute() or '..' in path.parts:raise RuntimeError('Unsafe archive path')
+ if member.uid!=0 or member.gid!=0 or member.uname!='root' or member.gname!='root':raise RuntimeError('Non-normalized archive ownership')
+ if not member.issym() and member.mode&0o7022:raise RuntimeError('Unsafe archive permissions')
+ if member.isdir() and member.mode&0o555!=0o555:raise RuntimeError('Unreadable archive directory')
+ if member.isfile() and member.mode&0o444!=0o444:raise RuntimeError('Unreadable archive file')
+ if member.issym() and (Path(member.linkname).is_absolute() or '..' in Path(member.linkname).parts):raise RuntimeError('Escaping archive symlink')
+ if not (member.isdir() or member.isfile() or member.issym()):raise RuntimeError('Unexpected archive member type')
 def validate(package):
  tar=subprocess.Popen(['dpkg-deb','--fsys-tarfile',str(package)],stdout=subprocess.PIPE)
  count=0
  try:
   with tarfile.open(fileobj=tar.stdout,mode='r|') as archive:
    for member in archive:
-    path=Path(member.name)
-    if path.is_absolute() or '..' in path.parts:raise RuntimeError('Unsafe archive path')
-    if member.uid!=0 or member.gid!=0 or member.uname!='root' or member.gname!='root':raise RuntimeError('Non-normalized archive ownership')
-    if member.mode&0o7022:raise RuntimeError('Unsafe archive permissions')
-    if member.isdir() and member.mode&0o555!=0o555:raise RuntimeError('Unreadable archive directory')
-    if member.isfile() and member.mode&0o444!=0o444:raise RuntimeError('Unreadable archive file')
-    if member.issym() and (Path(member.linkname).is_absolute() or '..' in Path(member.linkname).parts):raise RuntimeError('Escaping archive symlink')
-    if not (member.isdir() or member.isfile() or member.issym()):raise RuntimeError('Unexpected archive member type')
+    check_member(member)
     count+=1
   if tar.wait(timeout=120):raise RuntimeError('Could not inspect archive')
  finally:
