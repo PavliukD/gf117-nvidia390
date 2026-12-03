@@ -1,0 +1,7 @@
+#!/bin/sh
+exec >>/var/log/gf117-display-setup.log 2>&1
+export LD_LIBRARY_PATH=/opt/gf117-nvidia390/lib
+xrandr --listproviders
+xrandr --setprovideroutputsource modesetting NVIDIA-0 || exit 1
+xrandr --auto || exit 1
+xrandr --verbose

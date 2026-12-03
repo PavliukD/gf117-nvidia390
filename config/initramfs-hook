@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+case "$1" in prereqs) exit 0;; esac
+. /usr/share/initramfs-tools/hook-functions
+manual_add_modules ipmi_msghandler
+manual_add_modules video
+manual_add_modules drm
+manual_add_modules drm_kms_helper
+for name in nvidia nvidia-uvm nvidia-modeset nvidia-drm; do
+    mkdir -p "$DESTDIR/lib/modules/$version/extra"
+    cp "/opt/gf117-nvidia390/modules/$name.ko" "$DESTDIR/lib/modules/$version/extra/"
+done
+depmod -b "$DESTDIR" "$version"

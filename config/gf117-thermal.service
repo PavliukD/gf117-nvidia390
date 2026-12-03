@@ -1,0 +1,17 @@
+[Unit]
+Description=GF117 factory-max fan and secondary overtemperature shutdown
+Wants=gf117-desktop-prepare.service lightdm.service
+After=gf117-desktop-prepare.service lightdm.service
+ConditionKernelCommandLine=gf117.phase6=1
+
+[Service]
+Type=simple
+ExecStartPre=/opt/gf117-nvidia390/bin/prepare-fan
+ExecStart=/usr/bin/python3 /opt/gf117-nvidia390/bin/thermal-guard.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

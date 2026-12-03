@@ -1,0 +1,155 @@
+{
+  "files": {
+    "lib/libGLESv2_nvidia.so.390.157": {
+      "upstream_path": "libGLESv2_nvidia.so.390.157",
+      "sha256": "3ee5672495ab1a03543186d88e1eaaab43ef3b4dc8bbac10e3d4f1bde074278d"
+    },
+    "lib/libGLESv1_CM_nvidia.so.390.157": {
+      "upstream_path": "libGLESv1_CM_nvidia.so.390.157",
+      "sha256": "95addd82d1eda246da7ae64a0afea9de3a476397e3f4cafda4d7bc0cf54c0c8d"
+    },
+    "lib/libnvidia-glsi.so.390.157": {
+      "upstream_path": "libnvidia-glsi.so.390.157",
+      "sha256": "85ad0f73773117a78f2bf303cb377530be7ca6e6c915ace532c1ba305302ab9c"
+    },
+    "lib/libnvidia-ptxjitcompiler.so.390.157": {
+      "upstream_path": "libnvidia-ptxjitcompiler.so.390.157",
+      "sha256": "7021c204174cd116465b0556a76431a6410b76fb9dde6a28fdcb91238b44b10e"
+    },
+    "lib/libGLX_nvidia.so.390.157": {
+      "upstream_path": "libGLX_nvidia.so.390.157",
+      "sha256": "b317acb60577d281f197349c59d9c27c739d7df8d3d0647257c5c1723cad7f12"
+    },
+    "lib/libnvidia-fatbinaryloader.so.390.157": {
+      "upstream_path": "libnvidia-fatbinaryloader.so.390.157",
+      "sha256": "fa96c9a6e6164990199bc154dc4f7463233010bec47ad57ddfb68a1201048fbc"
+    },
+    "lib/libnvidia-compiler.so.390.157": {
+      "upstream_path": "libnvidia-compiler.so.390.157",
+      "sha256": "5ad62392c1ad280e20ba0060607a36134549cd00039d359d0055143c8f31b6e7"
+    },
+    "lib/libnvidia-eglcore.so.390.157": {
+      "upstream_path": "libnvidia-eglcore.so.390.157",
+      "sha256": "aabaad8f784ce3609359a26af3e78fbf2daf8ce3042d6c2d5294ae4f25fc945d"
+    },
+    "lib/libcuda.so.390.157": {
+      "upstream_path": "libcuda.so.390.157",
+      "sha256": "5db428242d077fa94ea81b7292501fee8935ded2abae96c9e6ca680b88c4391d"
+    },
+    "lib/libnvidia-glcore.so.390.157": {
+      "upstream_path": "libnvidia-glcore.so.390.157",
+      "sha256": "95bf2da8a7767d4dc75f20ddf33cc70b73e63a3ce499198488139d0ea0a4d3a0"
+    },
+    "lib/libEGL_nvidia.so.390.157": {
+      "upstream_path": "libEGL_nvidia.so.390.157",
+      "sha256": "b58057ed5c5738cc833260a3901e11547ed0fc70d9534be883dfdd34a25c667a"
+    },
+    "lib/libnvidia-tls.so.390.157": {
+      "upstream_path": "tls/libnvidia-tls.so.390.157",
+      "sha256": "90190850b369000a4e285d29b45e6603af696e8f24598666223d9291db39ee77"
+    },
+    "lib/libnvidia-ml.so.390.157": {
+      "upstream_path": "libnvidia-ml.so.390.157",
+      "sha256": "3e4bc1ca7d9140d19f58388af025f930322cb4d888c2aef4d79bf473c34656a6"
+    },
+    "lib/libnvidia-gtk2.so.390.157": {
+      "upstream_path": "libnvidia-gtk2.so.390.157",
+      "sha256": "f62b619a647cd84ac0a7f6053697e26fa0e3394acf5e7cc19d51b0e8bbe04fd5"
+    },
+    "lib32/libGLESv2_nvidia.so.390.157": {
+      "upstream_path": "32/libGLESv2_nvidia.so.390.157",
+      "sha256": "2c4f13426989be0b6d8c2f7bbf92c93dffca568184b2cb271dfb0004379b5bf0"
+    },
+    "lib32/libGLESv2.so.2": {
+      "upstream_path": "GLVND_DEB/usr/lib/i386-linux-gnu/libGLESv2.so.2.1.0",
+      "sha256": "28fcfe1216d7d9d3b58bff328cd2c72614895389e0932e7be01df95ec7ed7c68"
+    },
+    "lib32/libGLESv1_CM_nvidia.so.390.157": {
+      "upstream_path": "32/libGLESv1_CM_nvidia.so.390.157",
+      "sha256": "2df282db6000c7407243ba00071552fccd6d71dd9203d033aabbda24248ebf34"
+    },
+    "lib32/libnvidia-glsi.so.390.157": {
+      "upstream_path": "32/libnvidia-glsi.so.390.157",
+      "sha256": "c08077fbb7e5577aa9f8591e01c8eabbd1180c9f39ee767f02b957a46f7a7122"
+    },
+    "lib32/libnvidia-ptxjitcompiler.so.390.157": {
+      "upstream_path": "32/libnvidia-ptxjitcompiler.so.390.157",
+      "sha256": "ac0d6ab06999ec6902070b14ae78228727468c63b86f240d300f5e1266e2706e"
+    },
+    "lib32/libGLX_nvidia.so.390.157": {
+      "upstream_path": "32/libGLX_nvidia.so.390.157",
+      "sha256": "41a8eebeb9aa838a0a7c5beb9be6c3408f9c1500112126ae4031d5ee3600863b"
+    },
+    "lib32/libnvidia-fatbinaryloader.so.390.157": {
+      "upstream_path": "32/libnvidia-fatbinaryloader.so.390.157",
+      "sha256": "dff42d5e71fb8531709fee11a2e484f6be6b7cd7720845858da62626f9624037"
+    },
+    "lib32/libnvidia-compiler.so.390.157": {
+      "upstream_path": "32/libnvidia-compiler.so.390.157",
+      "sha256": "42c0fdbae593d11f2c0a00945c09f2c715274904de610fb2802e64561c7000c6"
+    },
+    "lib32/libnvidia-eglcore.so.390.157": {
+      "upstream_path": "32/libnvidia-eglcore.so.390.157",
+      "sha256": "d2ee28e7afbf1a0d9ea45033d808aae50a0fb3fd08c95b361f8574611f120434"
+    },
+    "lib32/libcuda.so.390.157": {
+      "upstream_path": "32/libcuda.so.390.157",
+      "sha256": "b53d8cd9feea0e323136ab4014d0c1a61e7d0ea9baaa3c90542870042b6f49e5"
+    },
+    "lib32/libnvidia-glcore.so.390.157": {
+      "upstream_path": "32/libnvidia-glcore.so.390.157",
+      "sha256": "49c71f9e8c85ca63f7853dc874a7f443862e7873cd81113d00d6d563dcb221f7"
+    },
+    "lib32/libEGL_nvidia.so.390.157": {
+      "upstream_path": "32/libEGL_nvidia.so.390.157",
+      "sha256": "5e62fd0294cd44f623e8c44e5e124cd6781360c437b2a88582eccf443ce2ec98"
+    },
+    "lib32/libnvidia-tls.so.390.157": {
+      "upstream_path": "32/tls/libnvidia-tls.so.390.157",
+      "sha256": "d0266adbafcdf08167fb999a5cd717e992556b90c050e3d6dc66b15c72b05aec"
+    },
+    "lib32/libnvidia-ml.so.390.157": {
+      "upstream_path": "32/libnvidia-ml.so.390.157",
+      "sha256": "3172b96d7fd29b2afdaaea023e65b851d4ecd09be14a03811909a0802aea5f50"
+    },
+    "bin/nvidia-settings": {
+      "upstream_path": "nvidia-settings",
+      "sha256": "ca658464cbc44c01b558ea39f5c787143f2140176671898658a89b88e48341d3"
+    },
+    "bin/nvidia-smi": {
+      "upstream_path": "nvidia-smi",
+      "sha256": "6f54be10bafae18ad4cc918eb785d2043aaf8683074fad2caabfb27c6060b943"
+    },
+    "xorg/drivers/nvidia_drv.so": {
+      "upstream_path": "nvidia_drv.so",
+      "sha256": "60905ea80af8ac114cd251a5595987fd7b8ce4c0d5cbbd4bba138e9128740913"
+    },
+    "xorg/extensions/libglx.so": {
+      "upstream_path": "libglx.so.390.157",
+      "sha256": "a441887484ed3389cd4f67f38e71246cb97dc3bfc9d1749a1efd9391337ea8df"
+    }
+  },
+  "symlinks": {
+    "lib/libGLX_nvidia.so.1": "libGLX_nvidia.so.390.157",
+    "lib/libnvidia-eglcore.so.1": "libnvidia-eglcore.so.390.157",
+    "lib/libnvidia-tls.so.1": "libnvidia-tls.so.390.157",
+    "lib/libGLESv2_nvidia.so.2": "libGLESv2_nvidia.so.390.157",
+    "lib/libnvidia-fatbinaryloader.so.1": "libnvidia-fatbinaryloader.so.390.157",
+    "lib/libGLESv2_nvidia.so.1": "libGLESv2_nvidia.so.390.157",
+    "lib/libEGL_nvidia.so.0": "libEGL_nvidia.so.390.157",
+    "lib/libcuda.so.1": "libcuda.so.390.157",
+    "lib/libGLESv1_CM_nvidia.so.1": "libGLESv1_CM_nvidia.so.390.157",
+    "lib/libnvidia-ml.so.1": "libnvidia-ml.so.390.157",
+    "lib/libEGL_nvidia.so.1": "libEGL_nvidia.so.390.157",
+    "lib/libGLX_nvidia.so.0": "libGLX_nvidia.so.390.157",
+    "lib/libnvidia-compiler.so.1": "libnvidia-compiler.so.390.157",
+    "lib/libnvidia-glcore.so.1": "libnvidia-glcore.so.390.157",
+    "lib/libnvidia-ptxjitcompiler.so.1": "libnvidia-ptxjitcompiler.so.390.157",
+    "lib32/libGLESv2_nvidia.so.2": "libGLESv2_nvidia.so.390.157",
+    "lib32/libEGL_nvidia.so.0": "libEGL_nvidia.so.390.157",
+    "lib32/libcuda.so.1": "libcuda.so.390.157",
+    "lib32/libGLESv1_CM_nvidia.so.1": "libGLESv1_CM_nvidia.so.390.157",
+    "lib32/libnvidia-ml.so.1": "libnvidia-ml.so.390.157",
+    "lib32/libGLX_nvidia.so.0": "libGLX_nvidia.so.390.157"
+  }
+}

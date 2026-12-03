@@ -1,0 +1,4 @@
+#!/bin/sh
+export LD_LIBRARY_PATH=/opt/gf117-nvidia390/lib
+export __GLX_VENDOR_LIBRARY_NAME=mesa
+exec /usr/lib/xorg/Xorg -config /opt/gf117-nvidia390/xorg.conf -modulepath /opt/gf117-nvidia390/xorg,/usr/lib/xorg/modules "$@"

@@ -1,0 +1,8 @@
+# Session library selection applies only to the dedicated NVIDIA boot mode.
+case " $(cat /proc/cmdline) " in
+ *' gf117.desktop=1 '*)
+   export LD_LIBRARY_PATH=/opt/gf117-nvidia390/lib:/opt/gf117-nvidia390/lib32${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+   unset __GLX_VENDOR_LIBRARY_NAME
+   export __EGL_VENDOR_LIBRARY_FILENAMES=/opt/gf117-nvidia390/10_nvidia.json:/usr/share/glvnd/egl_vendor.d/50_mesa.json
+   ;;
+esac

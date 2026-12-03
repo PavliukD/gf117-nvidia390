@@ -1,0 +1,2955 @@
+--- a/Kbuild
++++ b/Kbuild
+@@ -50,16 +50,23 @@
+ # - Tie into conftest (see the description below).
+ #
+ 
++#
++# Command to create a symbolic link, explicitly resolving the symlink target
++# to an absolute path to abstract away the difference between Linux < 6.13,
++# where the CWD is the Linux kernel source tree for Kbuild extmod builds, and
++# Linux >= 6.13, where the CWD is the external module source tree.
++#
++# This is used to create the nv*-kernel.o -> nv*-kernel.o_binary symlinks for
++# kernel modules which use precompiled binary object files.
++#
++
++quiet_cmd_symlink = SYMLINK $@
++ cmd_symlink = ln -sf $(abspath $<) $@
++
++
+ $(foreach _module, $(NV_KERNEL_MODULES), \
+  $(eval include $(src)/$(_module)/$(_module).Kbuild))
+ 
+-
+-#
+-# Define CFLAGS that apply to all the NVIDIA kernel modules. EXTRA_CFLAGS
+-# is deprecated since 2.6.24 in favor of ccflags-y, but we need to support
+-# older kernels which do not have ccflags-y. Newer kernels append
+-# $(EXTRA_CFLAGS) to ccflags-y for compatibility.
+-#
+ 
+ EXTRA_CFLAGS += -I$(src)/common/inc
+ EXTRA_CFLAGS += -I$(src)
+@@ -72,9 +79,10 @@
+ #
+ # Detect SGI UV systems and apply system-specific optimizations.
+ #
++ccflags-y += $(EXTRA_CFLAGS)
+ 
+ ifneq ($(wildcard /proc/sgi_uv),)
+- EXTRA_CFLAGS += -DNV_CONFIG_X86_UV
++ ccflags-y += -DNV_CONFIG_X86_UV
+ endif
+ 
+ 
+--- a/Makefile
++++ b/Makefile
+@@ -59,6 +59,12 @@
+     )
+   endif
+ 
++  KERNEL_ARCH = $(ARCH)
++
++  ifneq ($(filter $(ARCH),i386 x86_64),)
++    KERNEL_ARCH = x86
++  endif
++
+   NV_KERNEL_MODULES ?= $(wildcard nvidia nvidia-uvm nvidia-modeset nvidia-drm nvidia-vgpu-vfio)
+   NV_KERNEL_MODULES := $(filter-out $(NV_EXCLUDE_KERNEL_MODULES), \
+                                     $(NV_KERNEL_MODULES))
+@@ -98,8 +104,9 @@
+   # module symbols on which the Linux kernel's module resolution is dependent
+   # and hence must be used whenever present.
+ 
+-  LD_SCRIPT ?= $(KERNEL_SOURCES)/scripts/module-common.lds      \
+-               $(KERNEL_SOURCES)/arch/$(ARCH)/kernel/module.lds \
++  LD_SCRIPT ?= $(KERNEL_SOURCES)/scripts/module-common.lds             \
++               $(KERNEL_SOURCES)/arch/$(KERNEL_ARCH)/kernel/module.lds \
++               $(KERNEL_OUTPUT)/arch/$(KERNEL_ARCH)/module.lds         \
+                $(KERNEL_OUTPUT)/scripts/module.lds
+   NV_MODULE_COMMON_SCRIPTS := $(foreach s, $(wildcard $(LD_SCRIPT)), -T $(s))
+ 
+--- a/common/inc/nv-linux.h
++++ b/common/inc/nv-linux.h
+@@ -540,7 +540,9 @@
+     void *ptr = __vmalloc(size, GFP_KERNEL);
+ #endif
+     if (ptr)
++    {
+         NV_MEMDBG_ADD(ptr, size);
++    }
+     return ptr;
+ }
+ 
+@@ -554,7 +556,9 @@
+ {
+     void *ptr = ioremap(phys, size);
+     if (ptr)
++    {
+         NV_MEMDBG_ADD(ptr, size);
++    }
+     return ptr;
+ }
+ 
+@@ -566,7 +570,9 @@
+     void *ptr = ioremap(phys, size);
+ #endif
+     if (ptr)
++    {
+         NV_MEMDBG_ADD(ptr, size);
++    }
+     return ptr;
+ }
+ 
+@@ -575,7 +581,9 @@
+ #if defined(NV_IOREMAP_CACHE_PRESENT)
+     void *ptr = ioremap_cache(phys, size);
+     if (ptr)
++    {
+         NV_MEMDBG_ADD(ptr, size);
++    }
+     return ptr;
+ #else
+     return nv_ioremap(phys, size);
+@@ -587,7 +595,9 @@
+ #if defined(NV_IOREMAP_WC_PRESENT)
+     void *ptr = ioremap_wc(phys, size);
+     if (ptr)
++    {
+         NV_MEMDBG_ADD(ptr, size);
++    }
+     return ptr;
+ #else
+     return nv_ioremap_nocache(phys, size);
+@@ -604,14 +614,18 @@
+     { \
+         (ptr) = kmalloc(size, NV_GFP_KERNEL); \
+         if (ptr) \
++        { \
+             NV_MEMDBG_ADD(ptr, size); \
++        } \
+     }
+ 
+ #define NV_KMALLOC_ATOMIC(ptr, size) \
+     { \
+         (ptr) = kmalloc(size, NV_GFP_ATOMIC); \
+         if (ptr) \
++        { \
+             NV_MEMDBG_ADD(ptr, size); \
++        } \
+     }
+ 
+ 
+@@ -652,7 +666,9 @@
+     /* All memory cached in PPC64LE; can't honor 'cached' input. */
+     ptr = vmap(pages, page_count, VM_MAP, prot);
+     if (ptr)
++    {
+         NV_MEMDBG_ADD(ptr, page_count * PAGE_SIZE);
++    }
+     return (NvUPtr)ptr;
+ }
+ 
+@@ -1992,4 +2008,6 @@
+ #include <linux/backlight.h>
+ #endif
+ 
++#define NV_CHECK_EXPORT_SYMBOL(symbol)  (NV_IS_EXPORT_SYMBOL_PRESENT_##symbol && \
++                                         !NV_IS_EXPORT_SYMBOL_GPL_##symbol)
+ #endif  /* _NV_LINUX_H_ */
+--- a/common/inc/nv-mm.h
++++ b/common/inc/nv-mm.h
+@@ -29,6 +29,8 @@
+ typedef int vm_fault_t;
+ #endif
+ 
++#include <linux/mm.h>
++#include <linux/sched.h>
+ /* get_user_pages
+  *
+  * The 8-argument version of get_user_pages was deprecated by commit 
+@@ -45,58 +47,39 @@
+  * commit 8e50b8b07f462ab4b91bc1491b1c91bd75e4ad40 which cherry-picked the
+  * replacement of the write and force parameters with gup_flags
+  *
++ * Removed vmas parameter from get_user_pages() by commit 7bbf9c8c99
++ * ("mm/gup: remove unused vmas parameter from get_user_pages()")
++ * in linux-next, expected in v6.5-rc1 (2023-05-17)
++ *
+  */
+ 
+-#if defined(NV_GET_USER_PAGES_HAS_TASK_STRUCT)
+-    #if defined(NV_GET_USER_PAGES_HAS_WRITE_AND_FORCE_ARGS)
+-        #define NV_GET_USER_PAGES(start, nr_pages, write, force, pages, vmas) \
+-            get_user_pages(current, current->mm, start, nr_pages, write, force, pages, vmas)
+-    #else
+-        #include <linux/mm.h>
+-        #include <linux/sched.h>
+-
+-        static inline long NV_GET_USER_PAGES(unsigned long start,
+-                                             unsigned long nr_pages,
+-                                             int write,
+-                                             int force,
+-                                             struct page **pages,
+-                                             struct vm_area_struct **vmas)
+-        {
+-            unsigned int flags = 0;
+-
+-            if (write)
+-                flags |= FOLL_WRITE;
+-            if (force)
+-                flags |= FOLL_FORCE;
+-
+-            return get_user_pages(current, current->mm, start, nr_pages, flags,
+-                                  pages, vmas);
+-        }
+-    #endif
+-#else
+-    #if defined(NV_GET_USER_PAGES_HAS_WRITE_AND_FORCE_ARGS)
+-        #define NV_GET_USER_PAGES get_user_pages
+-    #else
+-        #include <linux/mm.h>
+-
+-        static inline long NV_GET_USER_PAGES(unsigned long start,
+-                                             unsigned long nr_pages,
+-                                             int write,
+-                                             int force,
+-                                             struct page **pages,
+-                                             struct vm_area_struct **vmas)
+-        {
+-            unsigned int flags = 0;
+-
+-            if (write)
+-                flags |= FOLL_WRITE;
+-            if (force)
+-                flags |= FOLL_FORCE;
+-
+-            return get_user_pages(start, nr_pages, flags, pages, vmas);
+-        }
+-    #endif
+-#endif
++#if defined(NV_GET_USER_PAGES_HAS_ARGS_FLAGS)
++    #define NV_GET_USER_PAGES(start, nr_pages, flags, pages, vmas) \
++        get_user_pages(start, nr_pages, flags, pages)
++#elif defined(NV_GET_USER_PAGES_HAS_ARGS_FLAGS_VMAS)
++    #define NV_GET_USER_PAGES get_user_pages
++#elif defined(NV_GET_USER_PAGES_HAS_ARGS_TSK_FLAGS_VMAS)
++    #define NV_GET_USER_PAGES(start, nr_pages, flags, pages, vmas) \
++        get_user_pages(current, current->mm, start, nr_pages, flags, pages, vmas)
++#else
++    static inline long NV_GET_USER_PAGES(unsigned long start,
++                                         unsigned long nr_pages,
++                                         unsigned int flags,
++                                         struct page **pages,
++                                         struct vm_area_struct **vmas)
++    {
++        int write = flags & FOLL_WRITE;
++        int force = flags & FOLL_FORCE;
++
++    #if defined(NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS)
++        return get_user_pages(start, nr_pages, write, force, pages, vmas);
++    #else
++        // NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS
++        return get_user_pages(current, current->mm, start, nr_pages, write,
++                              force, pages, vmas);
++    #endif // NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS
++    }
++#endif // NV_GET_USER_PAGES_HAS_ARGS_FLAGS
+ 
+ /*
+  * get_user_pages_remote() was added by commit 1e9877902dc7
+@@ -128,74 +111,66 @@
+  * commit 64019a2e467a ("mm/gup: remove task_struct pointer for
+  * all gup code") in v5.9-rc1 (2020-08-11).
+  *
++ * Removed vmas parameter from get_user_pages_remote() by commit a4bde14d549 
++ * ("mm/gup: remove vmas parameter from get_user_pages_remote()")
++ * in linux-next, expected in v6.5-rc1 (2023-05-14)
++ *
+  */
+ 
+ #if defined(NV_GET_USER_PAGES_REMOTE_PRESENT)
+-    #if defined(NV_GET_USER_PAGES_REMOTE_HAS_WRITE_AND_FORCE_ARGS)
+-        #define NV_GET_USER_PAGES_REMOTE    get_user_pages_remote
+-    #else
+-        static inline long NV_GET_USER_PAGES_REMOTE(struct task_struct *tsk,
+-                                                    struct mm_struct *mm,
++    #if defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED)
++        #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, vmas, locked) \
++            get_user_pages_remote(mm, start, nr_pages, flags, pages, locked)
++
++    #elif defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED_VMAS)
++        #define NV_GET_USER_PAGES_REMOTE get_user_pages_remote
++
++    #elif defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_LOCKED_VMAS)
++        #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, vmas, locked) \
++            get_user_pages_remote(NULL, mm, start, nr_pages, flags, pages, vmas, locked)
++
++    #elif defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_VMAS)
++        #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, vmas, locked) \
++            get_user_pages_remote(NULL, mm, start, nr_pages, flags, pages, vmas)
++
++    #else
++        // NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_WRITE_FORCE_VMAS
++        static inline long NV_GET_USER_PAGES_REMOTE(struct mm_struct *mm,
+                                                     unsigned long start,
+                                                     unsigned long nr_pages,
+-                                                    int write,
+-                                                    int force,
++                                                    unsigned int flags,
+                                                     struct page **pages,
+-                                                    struct vm_area_struct **vmas)
++                                                    struct vm_area_struct **vmas,
++                                                    int *locked)
+         {
+-            unsigned int flags = 0;
+-
+-            if (write)
+-                flags |= FOLL_WRITE;
+-            if (force)
+-                flags |= FOLL_FORCE;
+-
+-        #if defined(NV_GET_USER_PAGES_REMOTE_HAS_LOCKED_ARG)
+-            #if defined (NV_GET_USER_PAGES_REMOTE_HAS_TSK_ARG)
+-               return get_user_pages_remote(tsk, mm, start, nr_pages, flags,
+-                                            pages, vmas, NULL);
+-            #else
+-               return get_user_pages_remote(mm, start, nr_pages, flags,
+-                                            pages, vmas, NULL);
+-            #endif
+-
+-        #else
+-
+-               return get_user_pages_remote(tsk, mm, start, nr_pages, flags,
+-                                            pages, vmas);
+-
+-        #endif
+-
++            int write = flags & FOLL_WRITE;
++            int force = flags & FOLL_FORCE;
++
++            return get_user_pages_remote(NULL, mm, start, nr_pages, write, force,
++                                         pages, vmas);
+         }
+-    #endif
+-#else
+-    #if defined(NV_GET_USER_PAGES_HAS_WRITE_AND_FORCE_ARGS)
+-        #define NV_GET_USER_PAGES_REMOTE    NV_GET_USER_PAGES
+-    #else
+-        #include <linux/mm.h>
+-        #include <linux/sched.h>
+-
+-        static inline long NV_GET_USER_PAGES_REMOTE(struct task_struct *tsk,
+-                                                    struct mm_struct *mm,
++    #endif // NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED
++#else
++    #if defined(NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS)
++        static inline long NV_GET_USER_PAGES_REMOTE(struct mm_struct *mm,
+                                                     unsigned long start,
+                                                     unsigned long nr_pages,
+-                                                    int write,
+-                                                    int force,
++                                                    unsigned int flags,
+                                                     struct page **pages,
+-                                                    struct vm_area_struct **vmas)
++                                                    struct vm_area_struct **vmas,
++                                                    int *locked)
+         {
+-            unsigned int flags = 0;
+-
+-            if (write)
+-                flags |= FOLL_WRITE;
+-            if (force)
+-                flags |= FOLL_FORCE;
+-
+-            return get_user_pages(tsk, mm, start, nr_pages, flags, pages, vmas);
++            int write = flags & FOLL_WRITE;
++            int force = flags & FOLL_FORCE;
++
++            return get_user_pages(NULL, mm, start, nr_pages, write, force, pages, vmas);
+         }
+-    #endif
+-#endif
+-
++
++    #else
++        #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, vmas, locked) \
++            get_user_pages(NULL, mm, start, nr_pages, flags, pages, vmas)
++    #endif // NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS
++#endif // NV_GET_USER_PAGES_REMOTE_PRESENT
+ 
+ /*
+  * The .virtual_address field was effectively renamed to .address, by these
+@@ -282,4 +257,27 @@
+ #endif
+ }
+ 
++#include <linux/version.h>
++#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 0, 0)
++typedef unsigned long vm_flags_t;
++#endif
++
++static inline void nv_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
++{
++#if defined(NV_VM_AREA_STRUCT_HAS_CONST_VM_FLAGS)
++    vm_flags_set(vma, flags);
++#else
++    vma->vm_flags |= flags;
++#endif
++}
++
++static inline void nv_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
++{
++#if defined(NV_VM_AREA_STRUCT_HAS_CONST_VM_FLAGS)
++    vm_flags_clear(vma, flags);
++#else
++    vma->vm_flags &= ~flags;
++#endif
++}
++
+ #endif // __NV_MM_H__
+--- a/common/inc/nv-timer.h
++++ b/common/inc/nv-timer.h
+@@ -63,4 +63,13 @@
+ #endif
+ }
+ 
++static inline void nv_timer_delete_sync(struct timer_list *timer)
++{
++#if !defined(NV_BSD) && NV_IS_EXPORT_SYMBOL_PRESENT_timer_delete_sync
++    timer_delete_sync(timer);
++#else
++    del_timer_sync(timer);
++#endif
++}
++
+ #endif // __NV_TIMER_H__
+--- a/conftest.sh
++++ b/conftest.sh
+@@ -145,6 +145,7 @@
+     FILES_ARCH="$FILES_ARCH asm/powernv.h"
+     FILES_ARCH="$FILES_ARCH asm/tlbflush.h"
+     FILES_ARCH="$FILES_ARCH asm/pgtable_types.h"
++    FILES_ARCH="$FILES_ARCH asm/page.h"
+ 
+     translate_and_find_header_files $HEADERS      $FILES
+     translate_and_find_header_files $HEADERS_ARCH $FILES_ARCH
+@@ -153,7 +154,8 @@
+ build_cflags() {
+     BASE_CFLAGS="-O2 -D__KERNEL__ \
+ -DKBUILD_BASENAME=\"#conftest$$\" -DKBUILD_MODNAME=\"#conftest$$\" \
+--nostdinc -isystem $ISYSTEM"
++-nostdinc -isystem $ISYSTEM \
++-Wno-implicit-function-declaration -Wno-strict-prototypes"
+ 
+     if [ "$OUTPUT" != "$SOURCES" ]; then
+         OUTPUT_CFLAGS="-I$OUTPUT/include2 -I$OUTPUT/include"
+@@ -331,7 +333,7 @@
+     SYMBOL="$1"
+     TAB='	'
+ 
+-    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_SYMBOL.*\$" \
++    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_SYMBOL\(_GPL\)\?\s*\$" \
+                "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
+         echo "#define NV_IS_EXPORT_SYMBOL_PRESENT_$SYMBOL 1" |
+             append_conftest "symbols"
+@@ -352,7 +354,7 @@
+     SYMBOL="$1"
+     TAB='	'
+ 
+-    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_\(UNUSED_\)*SYMBOL_GPL\$" \
++    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_\(UNUSED_\)*SYMBOL_GPL\s*\$" \
+                "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
+         echo "#define NV_IS_EXPORT_SYMBOL_GPL_$SYMBOL 1" |
+             append_conftest "symbols"
+@@ -431,10 +433,14 @@
+             # Determine if the set_memory_uc() function is present.
+             #
+             CODE="
++            #include <linux/types.h>
+             #if defined(NV_ASM_SET_MEMORY_H_PRESENT)
+             #if defined(NV_ASM_PGTABLE_TYPES_H_PRESENT)
+             #include <asm/pgtable_types.h>
+             #endif
++            #if defined(NV_ASM_PAGE_H_PRESENT)
++            #include <asm/page.h>
++            #endif
+             #include <asm/set_memory.h>
+             #else
+             #include <asm/cacheflush.h>
+@@ -451,10 +457,14 @@
+             # Determine if the set_memory_array_uc() function is present.
+             #
+             CODE="
++            #include <linux/types.h>
+             #if defined(NV_ASM_SET_MEMORY_H_PRESENT)
+             #if defined(NV_ASM_PGTABLE_TYPES_H_PRESENT)
+             #include <asm/pgtable_types.h>
+             #endif
++            #if defined(NV_ASM_PAGE_H_PRESENT)
++            #include <asm/page.h>
++            #endif
+             #include <asm/set_memory.h>
+             #else
+             #include <asm/cacheflush.h>
+@@ -506,9 +516,13 @@
+             # Determine if the set_pages_uc() function is present.
+             #
+             CODE="
++            #include <linux/types.h>
+             #if defined(NV_ASM_SET_MEMORY_H_PRESENT)
+             #if defined(NV_ASM_PGTABLE_TYPES_H_PRESENT)
+             #include <asm/pgtable_types.h>
++            #endif
++            #if defined(NV_ASM_PAGE_H_PRESENT)
++            #include <asm/page.h>
+             #endif
+             #include <asm/set_memory.h>
+             #else
+@@ -570,6 +584,11 @@
+             # Determine if the pci_get_domain_bus_and_slot() function
+             # is present.
+             #
++            # Added by commit 3c299dc22635 ("PCI: add
++            # pci_get_domain_bus_and_slot function") in 2.6.33 but aarch64
++            # support was added by commit d1e6dc91b532 ("arm64: Add
++            # architectural support for PCI") in 3.18.
++            #
+             CODE="
+             #include <linux/pci.h>
+             void conftest_pci_get_domain_bus_and_slot(void) {
+@@ -649,20 +668,6 @@
+             }"
+ 
+             compile_check_conftest "$CODE" "NV_HASH__REMAP_4K_PFN_PRESENT" "" "functions"
+-        ;;
+-
+-        follow_pfn)
+-            #
+-            # Determine if the follow_pfn() function is
+-            # present.
+-            #
+-            CODE="
+-            #include <linux/mm.h>
+-            void conftest_follow_pfn(void) {
+-                follow_pfn();
+-            }"
+-
+-            compile_check_conftest "$CODE" "NV_FOLLOW_PFN_PRESENT" "" "functions"
+         ;;
+ 
+         i2c_adapter)
+@@ -840,6 +845,11 @@
+             #
+             # Determine the number of arguments to pass to the
+             # 'acpi_op_remove' routine.
++            #
++            # acpi_op_remove() return type was changed to void by commit
++            # 6c0eb5ba3500 (“ACPI: make remove callback of ACPI driver void”)
++            # in v6.2-rc1 (11-14-2022). NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT
++            # will be undefined for this case.
+             #
+ 
+             echo "$CONFTEST_PREAMBLE
+@@ -1797,9 +1807,8 @@
+             #
+             # Determine if the pde_data() function is present.
+             #
+-            # The commit c28198889c15 removed the function
+-            # 'PDE_DATA()', and replaced it with 'pde_data()'
+-            # ("proc: remove PDE_DATA() completely") in v5.17-rc1. 
++            # PDE_DATA() was replaced with pde_data() by commit 359745d78351
++            # ("proc: remove PDE_DATA() completely") in v5.17.
+             #
+             CODE="
+             #include <linux/proc_fs.h>
+@@ -1887,7 +1896,7 @@
+             # Determine if atomic_long_t and associated functions are defined
+             # Added in 2.6.16 2006-01-06 d3cb487149bd706aa6aeb02042332a450978dc1c
+             CODE="
+-            #include <asm/atomic.h>
++            #include <linux/atomic.h>
+             void conftest_atomic_long(void) {
+                 atomic_long_t data;
+                 atomic_long_read(&data);
+@@ -1901,7 +1910,7 @@
+         atomic64_type)
+             # Determine if atomic64_t and associated functions are defined
+             CODE="
+-            #include <asm/atomic.h>
++            #include <linux/atomic.h>
+             void conftest_atomic64(void) {
+                 atomic64_t data;
+                 atomic64_read(&data);
+@@ -2135,8 +2144,8 @@
+             # Determine if the get_dma_ops() function is present.
+             #
+             # Commit 0a0f0d8be76d ("dma-mapping: split <linux/dma-mapping.h>")
+-            # in v5.10-rc1 (2020-09-22), moved get_dma_ops() function
+-            # prototype from <linux/dma-mapping.h> to <linux/dma-map-ops.h>.
++            # in v5.10 moved get_dma_ops() function prototype from
++            # <linux/dma-mapping.h> to <linux/dma-map-ops.h>.
+             #
+             CODE="
+             #if defined(NV_LINUX_DMA_MAP_OPS_H_PRESENT)
+@@ -2506,7 +2515,7 @@
+             #   2013-12-11  b3f2333de8e81b089262b26d52272911523e605f
+             #
+             # The commit 57bb1ee60340 ("drm: Compile out legacy chunks from
+-            # struct drm_device") compiles out the legacy chunks like
++            # struct drm_device") in v5.11 compiles out the legacy chunks like
+             # drm_driver::legacy_dev_list.
+             #
+             CODE="
+@@ -2529,14 +2538,14 @@
+             #
+             # Determine if jiffies_to_timespec() is present
+             #
+-            # removed by commit 751addac78b6
+-            # ("y2038: remove obsolete jiffies conversion functions")
+-            # in v5.6-rc1 (2019-12-13).
+-        CODE="
+-        #include <linux/jiffies.h>
+-        void conftest_jiffies_to_timespec(void){
+-            jiffies_to_timespec();
+-        }"
++            # Removed by commit 751addac78b6 ("y2038: remove obsolete jiffies
++            # conversion functions") in v5.6.
++            #
++            CODE="
++            #include <linux/jiffies.h>
++            void conftest_jiffies_to_timespec(void){
++                jiffies_to_timespec();
++            }"
+             compile_check_conftest "$CODE" "NV_JIFFIES_TO_TIMESPEC_PRESENT" "" "functions"
+         ;;
+ 
+@@ -2546,14 +2555,21 @@
+             #   drm_universal_plane_init()
+             #   drm_crtc_init_with_planes()
+             #   drm_encoder_init()
+-            # have a 'name' argument, which was added by these commits:
+-            #   drm_universal_plane_init:   2015-12-09  b0b3b7951114315d65398c27648705ca1c322faa
+-            #   drm_crtc_init_with_planes:  2015-12-09  f98828769c8838f526703ef180b3088a714af2f9
+-            #   drm_encoder_init:           2015-12-09  13a3d91f17a5f7ed2acd275d18b6acfdb131fb15
+-            #
+-            # Additionally determine whether drm_universal_plane_init() has a
+-            # 'format_modifiers' argument, which was added by:
+-            #   2017-07-23  e6fc3b68558e4c6d8d160b5daf2511b99afa8814
++            # have a 'name' argument.
++            #
++            # drm_universal_plane_init was updated by commit b0b3b7951114
++            # ("drm: Pass 'name' to drm_universal_plane_init()") in v4.5.
++            #
++            # drm_crtc_init_with_planes was updated by commit f98828769c88
++            # ("drm: Pass 'name' to drm_crtc_init_with_planes()") in v4.5.
++            #
++            # drm_encoder_init was updated by commit 13a3d91f17a5 ("drm: Pass
++            # 'name' to drm_encoder_init()") in v4.5.
++            #
++            # Additionally, determine whether drm_universal_plane_init() has
++            # a 'format_modifiers' argument, which was added by commit
++            # e6fc3b68558e ("drm: Plumb modifiers through plane init") in
++            # v4.14.
+             #
+             CODE="
+             #if defined(NV_DRM_DRMP_H_PRESENT)
+@@ -2835,7 +2851,11 @@
+         pci_stop_and_remove_bus_device)
+             #
+             # Determine if the pci_stop_and_remove_bus_device() function is present.
+-            # Added in 3.4-rc1 2012-02-25 210647af897af8ef2d00828aa2a6b1b42206aae6
++            #
++            # Added by commit 210647af897a ("PCI: Rename pci_remove_bus_device
++            # to pci_stop_and_remove_bus_device") in v3.4 (2012-02-25) but
++            # aarch64 support was added by commit d1e6dc91b532 ("arm64: Add
++            # architectural support for PCI") in v3.18.
+             #
+             CODE="
+             #include <linux/types.h>
+@@ -2955,6 +2975,22 @@
+             fi
+         ;;
+ 
++        file_operations_fop_unsigned_offset_present)
++            #
++            # Determine if the FOP_UNSIGNED_OFFSET define is present.
++            #
++            # Added by commit 641bb4394f40 ("fs: move FMODE_UNSIGNED_OFFSET to
++            # fop_flags") in v6.12.
++            #
++            CODE="
++            #include <linux/fs.h>
++            int conftest_file_operations_fop_unsigned_offset_present(void) {
++                return FOP_UNSIGNED_OFFSET;
++            }"
++
++            compile_check_conftest "$CODE" "NV_FILE_OPERATIONS_FOP_UNSIGNED_OFFSET_PRESENT" "" "types"
++        ;;
++
+         mm_context_t)
+             #
+             # Determine if the 'mm_context_t' data type is present
+@@ -2978,25 +3014,71 @@
+                 return
+             fi
+         ;;
+-        get_user_pages)     
++        get_user_pages)
+             #
+             # Conftest for get_user_pages()
+             #
+             # Use long type for get_user_pages and unsigned long for nr_pages
+-            # 2013 Feb 22: 28a35716d317980ae9bc2ff2f84c33a3cda9e884
+-            #
+-            # Removed struct task_struct *tsk & struct mm_struct *mm from get_user_pages.
+-            # 2016 Feb 12: cde70140fed8429acf7a14e2e2cbd3e329036653
+-            #
+-            # Replaced get_user_pages6 with get_user_pages.
+-            # 2016 April 4: c12d2da56d0e07d230968ee2305aaa86b93a6832
+-            #
+-            # Replaced write and force parameters with gup_flags.
+-            # 2016 Oct 12: 768ae309a96103ed02eb1e111e838c87854d8b51
++            # by commit 28a35716d317 ("mm: use long type for page counts
++            # in mm_populate() and get_user_pages()") in v3.9 (2013-02-22)
++            #
++            # Removed struct task_struct *tsk & struct mm_struct *mm from
++            # get_user_pages by commit cde70140fed8 ("mm/gup: Overload
++            # get_user_pages() functions") in v4.6 (2016-02-12)
++            #
++            # Replaced get_user_pages6 with get_user_pages by commit
++            # c12d2da56d0e ("mm/gup: Remove the macro overload API migration
++            # helpers from the get_user*() APIs") in v4.6 (2016-04-04)
++            #
++            # Replaced write and force parameters with gup_flags by
++            # commit 768ae309a961 ("mm: replace get_user_pages() write/force
++            # parameters with gup_flags") in v4.9 (2016-10-13)
++            #
++            # Removed vmas parameter from get_user_pages() by commit 54d020692b34
++            # ("mm/gup: remove unused vmas parameter from get_user_pages()")
++            # in v6.5.
+             #
+             # linux-4.4.168 cherry-picked commit 768ae309a961 without
+             # c12d2da56d0e which is covered in Conftest #3.
+             #
++
++            #
++            # This function sets the NV_GET_USER_PAGES_* macros as per the below
++            # passing conftest's
++            #
++            set_get_user_pages_defines () {
++                if [ "$1" = "NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS" ]; then
++                    echo "#define NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS" ]; then
++                    echo "#define NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_HAS_ARGS_TSK_FLAGS_VMAS" ]; then
++                    echo "#define NV_GET_USER_PAGES_HAS_ARGS_TSK_FLAGS_VMAS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_HAS_ARGS_TSK_FLAGS_VMAS" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_HAS_ARGS_FLAGS_VMAS" ]; then
++                    echo "#define NV_GET_USER_PAGES_HAS_ARGS_FLAGS_VMAS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_HAS_ARGS_FLAGS_VMAS" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_HAS_ARGS_FLAGS" ]; then
++                    echo "#define NV_GET_USER_PAGES_HAS_ARGS_FLAGS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_HAS_ARGS_FLAGS" | append_conftest "functions"
++                fi
++
++            }
++
+             # Conftest #1: Check if get_user_pages accepts 6 arguments.
+             # Return if true.
+             # Fall through to conftest #2 on failure.
+@@ -3013,17 +3095,17 @@
+             }" > conftest$$.c
+ 
+             $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
+-            rm -f conftest$$.c    
++            rm -f conftest$$.c
+             if [ -f conftest$$.o ]; then
+-                echo "#define NV_GET_USER_PAGES_HAS_WRITE_AND_FORCE_ARGS" | append_conftest "functions"
+-                echo "#undef NV_GET_USER_PAGES_HAS_TASK_STRUCT" | append_conftest "functions"
++                set_get_user_pages_defines "NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS"
+                 rm -f conftest$$.o
+                 return
+             fi
+-            
++
+             # Conftest #2: Check if get_user_pages has gup_flags instead of
+             # write and force parameters. And that gup doesn't accept a
+-            # task_struct and mm_struct as its first arguments.
++            # task_struct and mm_struct as its first arguments. get_user_pages
++            # has vm_area_struct as its last argument.
+             # Return if available.
+             # Fall through to conftest #3 on failure.
+ 
+@@ -3041,17 +3123,17 @@
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+-                echo "#undef NV_GET_USER_PAGES_HAS_WRITE_AND_FORCE_ARGS" | append_conftest "functions"
+-                echo "#undef NV_GET_USER_PAGES_HAS_TASK_STRUCT" | append_conftest "functions"
++                set_get_user_pages_defines "NV_GET_USER_PAGES_HAS_ARGS_FLAGS_VMAS"
+                 rm -f conftest$$.o
+                 return
+             fi
+ 
+             # Conftest #3: Check if get_user_pages has gup_flags instead of
+-            # write and force parameters AND that gup has task_struct and
+-            # mm_struct as its first arguments.
++            # write and force parameters. The gup has task_struct and
++            # mm_struct as its first arguments. get_user_pages
++            # has vm_area_struct as its last argument.
+             # Return if available.
+-            # Fall through to default case if absent.
++            # Fall through to conftest #4 on failure.
+ 
+             echo "$CONFTEST_PREAMBLE
+             #include <linux/mm.h>
+@@ -3069,14 +3151,35 @@
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+-                echo "#undef NV_GET_USER_PAGES_HAS_WRITE_AND_FORCE_ARGS" | append_conftest "functions"
+-                echo "#define NV_GET_USER_PAGES_HAS_TASK_STRUCT" | append_conftest "functions"
++                set_get_user_pages_defines "NV_GET_USER_PAGES_HAS_ARGS_TSK_FLAGS_VMAS"
+                 rm -f conftest$$.o
+                 return
+             fi
+ 
+-            echo "#define NV_GET_USER_PAGES_HAS_WRITE_AND_FORCE_ARGS" | append_conftest "functions"
+-            echo "#define NV_GET_USER_PAGES_HAS_TASK_STRUCT" | append_conftest "functions"
++            # Conftest #4: gup doesn't accept a task_struct and mm_struct as 
++            # its first arguments. check if get_user_pages() does not take
++            # vmas argument.
++            # Fall through to default case otherwise.
++
++            echo "$CONFTEST_PREAMBLE
++            #include <linux/mm.h>
++            long get_user_pages(unsigned long start,
++                                unsigned long nr_pages,
++                                unsigned int gup_flags,
++                                struct page **pages) {
++                return 0;
++            }" > conftest$$.c
++
++            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++            rm -f conftest$$.c
++
++            if [ -f conftest$$.o ]; then
++                set_get_user_pages_defines "NV_GET_USER_PAGES_HAS_ARGS_FLAGS"
++                rm -f conftest$$.o
++                return
++            fi
++
++            set_get_user_pages_defines "NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS"
+ 
+             return
+         ;;
+@@ -3086,21 +3189,71 @@
+             # Determine if the function get_user_pages_remote() is
+             # present and has write/force/locked/tsk parameters.
+             #
+-            # get_user_pages_remote() was added by:
+-            #   2016 Feb 12: 1e9877902dc7e11d2be038371c6fbf2dfcd469d7
++            # get_user_pages_remote() was added by commit 1e9877902dc7
++            # ("mm/gup: Introduce get_user_pages_remote()") in v4.6 (2016-02-12)
+             #
+             # get_user_pages[_remote]() write/force parameters
+-            # replaced with gup_flags:
+-            #   2016 Oct 12: 768ae309a96103ed02eb1e111e838c87854d8b51
+-            #   2016 Oct 12: 9beae1ea89305a9667ceaab6d0bf46a045ad71e7
+-            #
+-            # get_user_pages_remote() added 'locked' parameter
+-            #   2016 Dec 14:5b56d49fc31dbb0487e14ead790fc81ca9fb2c99
++            # replaced with gup_flags by commits 768ae309a961 ("mm: replace
++            # get_user_pages() write/force parameters with gup_flags") and
++            # commit 9beae1ea8930 ("mm: replace get_user_pages_remote()
++            # write/force parameters with gup_flags") in v4.9 (2016-10-13)
++            #
++            # get_user_pages_remote() added 'locked' parameter by
++            # commit 5b56d49fc31d ("mm: add locked parameter to
++            # get_user_pages_remote()") in v4.10 (2016-12-14)
+             #
+             # get_user_pages_remote() removed 'tsk' parameter by
+             # commit 64019a2e467a ("mm/gup: remove task_struct pointer for
+-            # all gup code") in v5.9-rc1 (2020-08-11).
+-            #
++            # all gup code") in v5.9.
++            #
++            # Removed vmas parameter from get_user_pages_remote() by commit
++            # ca5e863233e8 ("mm/gup: remove vmas parameter from
++            # get_user_pages_remote()") in v6.5.
++            #
++
++            #
++            # This function sets the NV_GET_USER_PAGES_REMOTE_* macros as per
++            # the below passing conftest's
++            #
++            set_get_user_pages_remote_defines () {
++                if [ "$1" = "" ]; then
++                    echo "#undef NV_GET_USER_PAGES_REMOTE_PRESENT" | append_conftest "functions"
++                else
++                    echo "#define NV_GET_USER_PAGES_REMOTE_PRESENT" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_WRITE_FORCE_VMAS" ]; then
++                    echo "#define NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_WRITE_FORCE_VMAS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_WRITE_FORCE_VMAS" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_VMAS" ]; then
++                    echo "#define NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_VMAS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_VMAS" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_LOCKED_VMAS" ]; then
++                    echo "#define NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_LOCKED_VMAS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_LOCKED_VMAS" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED_VMAS" ]; then
++                    echo "#define NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED_VMAS" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED_VMAS" | append_conftest "functions"
++                fi
++
++                if [ "$1" = "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED" ]; then
++                    echo "#define NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED" | append_conftest "functions"
++                else
++                    echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED" | append_conftest "functions"
++                fi
++
++            }
++
+             # conftest #1: check if get_user_pages_remote() is available
+             # return if not available.
+             # Fall through to conftest #2 if it is present
+@@ -3115,18 +3268,16 @@
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+-                echo "#undef NV_GET_USER_PAGES_REMOTE_PRESENT" | append_conftest "functions"
+-                echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_TSK_ARG" | append_conftest "functions"
+-                echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_WRITE_AND_FORCE_ARGS" | append_conftest "functions"
+-                echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_LOCKED_ARG" | append_conftest "functions"
++                set_get_user_pages_remote_defines ""
+                 rm -f conftest$$.o
+                 return
+             fi
+ 
+-            # conftest #2: check if get_user_pages_remote() has write and
+-            # force arguments. Return if these arguments are present
++            #
++            # conftest #2: check if get_user_pages_remote() has write, force
++            # and vmas arguments. Return if these arguments are present
+             # Fall through to conftest #3 if these args are absent.
+-            echo "#define NV_GET_USER_PAGES_REMOTE_PRESENT" | append_conftest "functions"
++            #
+             echo "$CONFTEST_PREAMBLE
+             #include <linux/mm.h>
+             long get_user_pages_remote(struct task_struct *tsk,
+@@ -3144,18 +3295,41 @@
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+-                echo "#define NV_GET_USER_PAGES_REMOTE_HAS_TSK_ARG" | append_conftest "functions"
+-                echo "#define NV_GET_USER_PAGES_REMOTE_HAS_WRITE_AND_FORCE_ARGS" | append_conftest "functions"
+-                echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_LOCKED_ARG" | append_conftest "functions"
++                set_get_user_pages_remote_defines "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_WRITE_FORCE_VMAS"
+                 rm -f conftest$$.o
+                 return
+             fi
+ 
+-            echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_WRITE_AND_FORCE_ARGS" | append_conftest "functions"
+-
+-            #
+-            # conftest #3: check if get_user_pages_remote() has locked argument
+-            # Return if these arguments are present. Fall through to conftest #4
++            #
++            # conftest #3: check if get_user_pages_remote() has gpu_flags and
++            # vmas arguments. Return if these arguments are present
++            # Fall through to conftest #4 if these args are absent.
++            #
++            echo "$CONFTEST_PREAMBLE
++            #include <linux/mm.h>
++            long get_user_pages_remote(struct task_struct *tsk,
++                                       struct mm_struct *mm,
++                                       unsigned long start,
++                                       unsigned long nr_pages,
++                                       unsigned int gpu_flags,
++                                       struct page **pages,
++                                       struct vm_area_struct **vmas) {
++                return 0;
++            }" > conftest$$.c
++
++            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++            rm -f conftest$$.c
++
++            if [ -f conftest$$.o ]; then
++                set_get_user_pages_remote_defines "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_VMAS"
++                rm -f conftest$$.o
++                return
++            fi
++
++            #
++            # conftest #4: check if get_user_pages_remote() has locked and 
++            # vmas argument
++            # Return if these arguments are present. Fall through to conftest #5
+             # if these args are absent.
+             #
+             echo "$CONFTEST_PREAMBLE
+@@ -3175,14 +3349,13 @@
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+-                echo "#define NV_GET_USER_PAGES_REMOTE_HAS_TSK_ARG" | append_conftest "functions"
+-                echo "#define NV_GET_USER_PAGES_REMOTE_HAS_LOCKED_ARG" | append_conftest "functions"
++                set_get_user_pages_remote_defines "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_LOCKED_VMAS"
+                 rm -f conftest$$.o
+                 return
+             fi
+ 
+             #
+-            # conftest #4: check if get_user_pages_remote() does not take
++            # conftest #5: check if get_user_pages_remote() does not take
+             # tsk argument.
+             #
+             echo "$CONFTEST_PREAMBLE
+@@ -3201,14 +3374,33 @@
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+-                echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_TSK_ARG" | append_conftest "functions"
+-                echo "#define NV_GET_USER_PAGES_REMOTE_HAS_LOCKED_ARG" | append_conftest "functions"
++                set_get_user_pages_remote_defines "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED_VMAS"
+                 rm -f conftest$$.o
+-            else
+-
+-                echo "#define NV_GET_USER_PAGES_REMOTE_HAS_TSK_ARG" | append_conftest "functions"
+-                echo "#undef NV_GET_USER_PAGES_REMOTE_HAS_LOCKED_ARG" | append_conftest "functions"
+-            fi
++            fi
++
++            #
++            # conftest #6: check if get_user_pages_remote() does not take
++            # vmas argument.
++            #
++            echo "$CONFTEST_PREAMBLE
++            #include <linux/mm.h>
++            long get_user_pages_remote(struct mm_struct *mm,
++                                       unsigned long start,
++                                       unsigned long nr_pages,
++                                       unsigned int gup_flags,
++                                       struct page **pages,
++                                       int *locked) {
++                return 0;
++            }" > conftest$$.c
++
++            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++            rm -f conftest$$.c
++
++            if [ -f conftest$$.o ]; then
++                set_get_user_pages_remote_defines "NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED"
++                rm -f conftest$$.o
++            fi
++
+         ;;
+ 
+         usleep_range)
+@@ -3602,7 +3794,7 @@
+             #     2008-01-25  9ee85241fdaab358dff1d8647f20a478cfa512a1
+             #
+             CODE="
+-            #include <acpi/acpi_bus.h>
++            #include <linux/acpi.h>
+             int conftest_register_acpi_notifier(void) {
+                 return register_acpi_notifier();
+             }"
+@@ -3749,8 +3941,16 @@
+             #   2018-07-09  cde4c44d8769c1be16074c097592c46c7d64092b
+             #   2018-07-09  97e14fbeb53fe060c5f6a7a07e37fd24c087ed0c
+             #
+-            CODE="
++            # Note: up to 4.9 function was provided by drm_crtc.h by commit
++            # f453ba046074 in 2.6.29 (2008-12-29)
++            #
++            CODE="
++            #if defined(NV_DRM_DRM_CONNECTOR_H_PRESENT)
+             #include <drm/drm_connector.h>
++            #endif
++            #if defined(NV_DRM_DRM_CRTC_H_PRESENT)
++            #include <drm/drm_crtc.h>
++            #endif
+             void conftest_drm_connector_funcs_have_mode_in_name(void) {
+                 drm_mode_connector_attach_encoder();
+             }"
+@@ -3986,8 +4186,8 @@
+             #
+             # The DRIVER_PRIME flag was added by commit 3248877ea179 (drm:
+             # base prime/dma-buf support (v5)) in v3.4 (2011-11-25) and is
+-            # removed by commit 0424fdaf883a (drm/prime: Actually remove
+-            # DRIVER_PRIME everywhere) on 2019-06-17.
++            # removed by commit 0424fdaf883a ("drm/prime: Actually remove
++            # DRIVER_PRIME everywhere") in v5.4.
+             #
+             # DRIVER_PRIME definition moved from drmP.h to drm_drv.h by
+             # commit 85e634bce01a (drm: Extract drm_drv.h) in v4.10
+@@ -4043,17 +4243,17 @@
+             #
+             # drm_connector_for_each_possible_encoder() is added by commit
+             # 83aefbb887b5 (drm: Add drm_connector_for_each_possible_encoder())
+-            # in v4.19. The definition and prorotype is changed to take only
+-            # two arguments connector and encoder, by commit 62afb4ad425a
+-            # (drm/connector: Allow max possible encoders to attach to a
+-            # connector) in v5.5rc1.
++            # in v4.19.  The definition and prototype is changed to take only
++            # two arguments connector and encoder by commit 62afb4ad425a
++            # ("drm/connector: Allow max possible encoders to attach to a
++            # connector") in v5.5.
+             #
+             echo "$CONFTEST_PREAMBLE
+             #if defined(NV_DRM_DRMP_H_PRESENT)
+             #include <drm/drmP.h>
+             #endif
+ 
+-            #if defined(NV_DRM_CONNECTOR_H_PRESENT)
++            #if defined(NV_DRM_DRM_CONNECTOR_H_PRESENT)
+             #include <drm/drm_connector.h>
+             #endif
+ 
+@@ -4102,8 +4302,8 @@
+             #
+             # Determine if the 'struct proc_ops' type is present.
+             #
+-            # Added by commit d56c0d45f0e2 ("proc: decouple proc from VFS with 
+-            # "struct proc_ops"") in 5.6-rc1
++            # Added by commit d56c0d45f0e2 ("proc: decouple proc from VFS
++            # with "struct proc_ops"") in v5.6.
+             #
+             CODE="
+             #include <linux/proc_fs.h>
+@@ -4138,11 +4338,11 @@
+             # Added by commit fb7fcc96a86cf ("timekeeping: Standardize on
+             # ktime_get_*() naming") in 4.18 (2018-04-27)
+             #
+-        CODE="
+-        #include <linux/ktime.h>
+-        void conftest_ktime_get_raw_ts64(void){
+-            ktime_get_raw_ts64();
+-        }"
++            CODE="
++            #include <linux/ktime.h>
++            void conftest_ktime_get_raw_ts64(void){
++                ktime_get_raw_ts64();
++            }"
+             compile_check_conftest "$CODE" "NV_KTIME_GET_RAW_TS64_PRESENT" "" "functions"
+         ;;
+ 
+@@ -4153,11 +4353,11 @@
+             # Added by commit d6d29896c665d ("timekeeping: Provide timespec64
+             # based interfaces") in 3.17 (2014-07-16)
+             #
+-        CODE="
+-        #include <linux/ktime.h>
+-        void conftest_ktime_get_real_ts64(void){
+-            ktime_get_real_ts64();
+-        }"
++            CODE="
++            #include <linux/ktime.h>
++            void conftest_ktime_get_real_ts64(void){
++                ktime_get_real_ts64();
++            }"
+             compile_check_conftest "$CODE" "NV_KTIME_GET_REAL_TS64_PRESENT" "" "functions"
+         ;;
+ 
+@@ -4167,7 +4367,8 @@
+             #
+             # Kernel commit da1c55f1b272 ("mmap locking API: rename mmap_sem
+             # to mmap_lock") replaced the field 'mmap_sem' by 'mmap_lock'
+-            # in v5.8-rc1 (2020-06-08).
++            # in v5.8.
++            #
+             CODE="
+             #include <linux/mm_types.h>
+ 
+@@ -4224,12 +4425,11 @@
+             #
+             # Determine if the function drm_gem_object_put_unlocked() is present.
+             #
+-            # In v5.9-rc1, commit 2f4dd13d4bb8 ("drm/gem: add
+-            # drm_gem_object_put helper") removes drm_gem_object_put_unlocked()
+-            # function and replace its definition by transient macro. Commit
+-            # ab15d56e27be ("drm: remove transient
+-            # drm_gem_object_put_unlocked()") finally removes
+-            # drm_gem_object_put_unlocked() macro.
++            # Replaced with a transient macro by commit 2f4dd13d4bb8 ("drm/gem:
++            # add drm_gem_object_put helper") in v5.9.
++            #
++            # Finally removed by commit ab15d56e27be ("drm: remove transient
++            # drm_gem_object_put_unlocked()") in v5.9.
+             #
+             CODE="
+             #if defined(NV_DRM_DRMP_H_PRESENT)
+@@ -4252,7 +4452,7 @@
+             # field.
+             #
+             # Removed by commit 0425662fdf05 ("drm: Nuke mode->vrefresh") in
+-            # v5.9-rc1.
++            # v5.9.
+             #
+             CODE="
+             #include <drm/drm_modes.h>
+@@ -4270,7 +4470,7 @@
+             # Determine if drm_driver::master_set() returns integer value
+             #
+             # Changed to void by commit 907f53200f98 ("drm: vmwgfx: remove
+-            # drm_driver::master_set() return type") in v5.9-rc1.
++            # drm_driver::master_set() return type") in v5.9.
+             #
+             CODE="
+             #if defined(NV_DRM_DRMP_H_PRESENT)
+@@ -4296,7 +4496,7 @@
+             # function pointer.
+             #
+             # drm_driver::gem_free_object is removed by commit 1a9458aeb8eb
+-            # ("drm: remove drm_driver::gem_free_object") in v5.9-rc1.
++            # ("drm: remove drm_driver::gem_free_object") in v5.9.
+             #
+             CODE="
+             #if defined(NV_DRM_DRMP_H_PRESENT)
+@@ -4319,7 +4519,7 @@
+             # Determine if vga_tryget() is present
+             #
+             # vga_tryget() was removed by commit f369bc3f9096 ("vgaarb: mark
+-            # vga_tryget static") in v5.9-rc1 (2020-08-01).
++            # vga_tryget static") in v5.9.
+             #
+             CODE="
+             #include <linux/vgaarb.h>
+@@ -4336,7 +4536,7 @@
+             #
+             # pci_channel_state was removed by commit 16d79cd4e23b ("PCI: Use
+             # 'pci_channel_state_t' instead of 'enum pci_channel_state'") in
+-            # v5.9-rc1 (2020-07-02).
++            # v5.9.
+             #
+             CODE="
+             #include <linux/pci.h>
+@@ -4351,8 +4551,9 @@
+             #
+             # Determine if drm_prime_pages_to_sg() has 'dev' argument.
+             #
+-            # drm_prime_pages_to_sg() is updated to take 'dev' argument by commit
+-            # 707d561f77b5 ("drm: allow limiting the scatter list size.").
++            # drm_prime_pages_to_sg() is updated to take 'dev' argument by
++            # commit 707d561f77b5 ("drm: allow limiting the scatter list
++            # size.") in v5.10.
+             #
+             CODE="
+             #if defined(NV_DRM_DRMP_H_PRESENT)
+@@ -4376,9 +4577,9 @@
+             # Determine if drm_driver structure has the GEM and PRIME callback
+             # function pointers.
+             #
+-            # The GEM and PRIME callback are removed from drm_driver
+-            # structure, by commit d693def4fd1c ("drm: Remove obsolete GEM and
+-            # PRIME callbacks from struct drm_driver").
++            # The GEM and PRIME callbacks are removed from drm_driver
++            # structure by commit d693def4fd1c ("drm: Remove obsolete GEM and
++            # PRIME callbacks from struct drm_driver") in v5.11.
+             #
+             CODE="
+             #if defined(NV_DRM_DRMP_H_PRESENT)
+@@ -4407,8 +4608,8 @@
+             # Determine if drm_crtc_helper_funcs::atomic_check takes 'state'
+             # argument of 'struct drm_atomic_state' type.
+             #
+-            # The commit 29b77ad7b9ca ("drm/atomic: Pass the full state to CRTC
+-            # atomic_check") passed the full atomic state to
++            # Commit 29b77ad7b9ca ("drm/atomic: Pass the full state to CRTC
++            # atomic_check") in v5.11 passed the full atomic state to
+             # drm_crtc_helper_funcs::atomic_check()
+             #
+             # To test the signature of drm_crtc_helper_funcs::atomic_check(),
+@@ -4444,34 +4645,43 @@
+             # Determine if drm_gem_object_funcs::vmap takes 'map'
+             # argument of 'struct dma_buf_map' type.
+             #
+-            # The commit 49a3f51dfeee ("drm/gem: Use struct dma_buf_map in GEM
+-            # vmap ops and convert GEM backends") update
+-            # drm_gem_object_funcs::vmap to take 'map' argument.
++            # drm_gem_object_funcs::vmap is updated to take 'map' argument by
++            # commit 49a3f51dfeee ("drm/gem: Use struct dma_buf_map in GEM
++            # vmap ops and convert GEM backends") in v5.11.
++            #
++            # Note that the 'map' argument type is changed from 'struct dma_buf_map'
++            # to 'struct iosys_map' by commit 7938f4218168 ("dma-buf-map: Rename
++            # to iosys-map) in v5.18.
+             #
+             CODE="
+             #include <drm/drm_gem.h>
+             int conftest_drm_gem_object_vmap_has_map_arg(
+-                    struct drm_gem_object *obj, struct dma_buf_map *map) {
+-                return obj->funcs->vmap(obj, map);
++                    struct drm_gem_object *obj) {
++                return obj->funcs->vmap(obj, NULL);
+             }"
+ 
+             compile_check_conftest "$CODE" "NV_DRM_GEM_OBJECT_VMAP_HAS_MAP_ARG" "" "types"
+         ;;
+ 
+-        unsafe_follow_pfn)
+-            #
+-            # Determine if unsafe_follow_pfn() is present.
+-            #
+-            # unsafe_follow_pfn() was added by commit 69bacee7f9ad
+-            # ("mm: Add unsafe_follow_pfn") in v5.13-rc1.
++        follow_pfn)
++            #
++            # Determine if follow_pfn() is present.
++            #
++            # follow_pfn() was added by commit 3b6748e2dd69
++            # ("mm: introduce follow_pfn()") in v2.6.31-rc1, and removed
++            # by commit 233eb0bf3b94 ("mm: remove follow_pfn")
++            # from linux-next 233eb0bf3b94.
++            #
++            # Note: this commit never made it to the linux kernel, so
++            # unsafe_follow_pfn() never existed.
+             #
+             CODE="
+             #include <linux/mm.h>
+-            void conftest_unsafe_follow_pfn(void) {
+-                unsafe_follow_pfn();
+-            }"
+-
+-            compile_check_conftest "$CODE" "NV_UNSAFE_FOLLOW_PFN_PRESENT" "" "functions"
++            void conftest_follow_pfn(void) {
++                follow_pfn();
++            }"
++
++            compile_check_conftest "$CODE" "NV_FOLLOW_PFN_PRESENT" "" "functions"
+         ;;
+ 
+         drm_plane_atomic_check_has_atomic_state_arg)
+@@ -4479,8 +4689,8 @@
+             # Determine if drm_plane_helper_funcs::atomic_check takes 'state'
+             # argument of 'struct drm_atomic_state' type.
+             #
+-            # The commit 7c11b99a8e58 ("drm/atomic: Pass the full state to
+-            # planes atomic_check") passed the full atomic state to
++            # Commit 7c11b99a8e58 ("drm/atomic: Pass the full state to planes
++            # atomic_check") in v5.13 passes the full atomic state to
+             # drm_plane_helper_funcs::atomic_check()
+             #
+             # To test the signature of drm_plane_helper_funcs::atomic_check(),
+@@ -4516,7 +4726,7 @@
+             # Determine if the 'drm_device' structure has a 'pdev' field.
+             #
+             # Removed by commit b347e04452ff ("drm: Remove pdev field from
+-            # struct drm_device") in v5.14-rc1.
++            # struct drm_device") in v5.14.
+             #
+             CODE="
+             #if defined(NV_DRM_DRMP_H_PRESENT)
+@@ -4557,7 +4767,7 @@
+             # dma_resv_add_excl_fence() and dma_resv_add_shared_fence() were
+             # removed and replaced with dma_resv_add_fence() by commit
+             # 73511edf8b19 ("dma-buf: specify usage while adding fences to
+-            # dma_resv obj v7") in linux-next, expected in v5.19-rc1.
++            # dma_resv obj v7") in v5.19.
+             #
+             CODE="
+             #if defined(NV_LINUX_DMA_RESV_H_PRESENT)
+@@ -4645,6 +4855,178 @@
+             }"
+ 
+             compile_check_conftest "$CODE" "NV_ACPI_VIDEO_BACKLIGHT_USE_NATIVE" "" "functions"
++        ;;
++
++        drm_connector_has_override_edid)
++            #
++            # Determine if 'struct drm_connector' has an 'override_edid' member.
++            #
++            # Removed by commit 90b575f52c6a ("drm/edid: detach debugfs EDID
++            # override from EDID property update") in v6.2.
++            #
++            CODE="
++            #if defined(NV_DRM_DRM_CRTC_H_PRESENT)
++            #include <drm/drm_crtc.h>
++            #endif
++            #if defined(NV_DRM_DRM_CONNECTOR_H_PRESENT)
++            #include <drm/drm_connector.h>
++            #endif
++            int conftest_drm_connector_has_override_edid(void) {
++                return offsetof(struct drm_connector, override_edid);
++            }"
++
++            compile_check_conftest "$CODE" "NV_DRM_CONNECTOR_HAS_OVERRIDE_EDID" "" "types"
++        ;;
++
++        vm_area_struct_has_const_vm_flags)
++            #
++            # Determine if the 'vm_area_struct' structure has
++            # const 'vm_flags'.
++            #
++            # A union of '__vm_flags' and 'const vm_flags' was added by
++            # commit bc292ab00f6c ("mm: introduce vma->vm_flags wrapper
++            # functions") in v6.3.
++            #
++            CODE="
++            #include <linux/mm_types.h>
++            int conftest_vm_area_struct_has_const_vm_flags(void) {
++                return offsetof(struct vm_area_struct, __vm_flags);
++            }"
++
++            compile_check_conftest "$CODE" "NV_VM_AREA_STRUCT_HAS_CONST_VM_FLAGS" "" "types"
++        ;;
++
++        drm_driver_has_dumb_destroy)
++            #
++            # Determine if the 'drm_driver' structure has a 'dumb_destroy'
++            # function pointer.
++            #
++            # Removed by commit 96a7b60f6ddb ("drm: remove dumb_destroy
++            # callback") in v6.4.
++            #
++            CODE="
++            #if defined(NV_DRM_DRMP_H_PRESENT)
++            #include <drm/drmP.h>
++            #endif
++
++            #if defined(NV_DRM_DRM_DRV_H_PRESENT)
++            #include <drm/drm_drv.h>
++            #endif
++
++            int conftest_drm_driver_has_dumb_destroy(void) {
++                return offsetof(struct drm_driver, dumb_destroy);
++            }"
++
++            compile_check_conftest "$CODE" "NV_DRM_DRIVER_HAS_DUMB_DESTROY" "" "types"
++        ;;
++
++        drm_output_poll_changed)
++            #
++            # Determine whether drm_mode_config_funcs.output_poll_changed
++            # callback is present
++            #
++            # Removed by commit 446d0f4849b1 ("drm: Remove struct
++            # drm_mode_config_funcs.output_poll_changed") in v6.12. Hotplug
++            # event support is handled through the fbdev emulation interface
++            # going forward.
++            #
++            CODE="
++            #if defined(NV_DRM_DRM_MODE_CONFIG_H_PRESENT)
++            #include <drm/drm_mode_config.h>
++            #else
++            #include <drm/drm_crtc.h>
++            #endif
++            int conftest_drm_output_poll_changed_available(void) {
++                return offsetof(struct drm_mode_config_funcs, output_poll_changed);
++            }"
++
++            compile_check_conftest "$CODE" "NV_DRM_OUTPUT_POLL_CHANGED_PRESENT" "" "types"
++        ;;
++
++        drm_unlocked_ioctl_flag_present)
++            # Determine if DRM_UNLOCKED IOCTL flag is present.
++            #
++            # DRM_UNLOCKED was removed by commit 2798ffcc1d6a ("drm: Remove
++            # locking for legacy ioctls and DRM_UNLOCKED") in Linux
++            # next-20231208.
++            #
++            # DRM_UNLOCKED definition was moved from drmP.h to drm_ioctl.h by
++            # commit 2640981f3600 ("drm: document drm_ioctl.[hc]") in v4.12.
++            CODE="
++            #if defined(NV_DRM_DRM_IOCTL_H_PRESENT)
++            #include <drm/drm_ioctl.h>
++            #endif
++            #if defined(NV_DRM_DRMP_H_PRESENT)
++            #include <drm/drmP.h>
++            #endif
++            int flags = DRM_UNLOCKED;"
++
++            compile_check_conftest "$CODE" "NV_DRM_UNLOCKED_IOCTL_FLAG_PRESENT" "" "types"
++        ;;
++
++        drm_driver_has_date)
++            #
++            # Determine if the 'drm_driver' structure has a 'date' field.
++            #
++            # Removed by commit cb2e1c2136f7 ("drm: remove driver date from
++            # struct drm_driver and all drivers") in linux-next, expected in
++            # v6.14.
++            #
++            CODE="
++            #if defined(NV_DRM_DRMP_H_PRESENT)
++            #include <drm/drmP.h>
++            #endif
++
++            #if defined(NV_DRM_DRM_DRV_H_PRESENT)
++            #include <drm/drm_drv.h>
++            #endif
++
++            int conftest_drm_driver_has_date(void) {
++                return offsetof(struct drm_driver, date);
++            }"
++
++            compile_check_conftest "$CODE" "NV_DRM_DRIVER_HAS_DATE" "" "types"
++        ;;
++
++        drm_connector_helper_funcs_mode_valid_has_const_mode_arg)
++            #
++            # Determine if the 'mode' pointer argument is const in
++            # drm_connector_helper_funcs::mode_valid.
++            #
++            # The 'mode' pointer argument in
++            # drm_connector_helper_funcs::mode_valid was made const by commit
++            # 26d6fd81916e ("drm/connector: make mode_valid take a const struct
++            # drm_display_mode") in linux-next, expected in v6.15.
++            #
++            CODE="
++            #if defined(NV_DRM_DRM_ATOMIC_HELPER_H_PRESENT)
++            #include <drm/drm_atomic_helper.h>
++            #endif
++
++            static enum drm_mode_status conftest_drm_connector_mode_valid(struct drm_connector *connector,
++                                                         const struct drm_display_mode *mode) {
++                return 0;
++            }
++
++            const struct drm_connector_helper_funcs conftest_drm_connector_helper_funcs = {
++                .mode_valid = conftest_drm_connector_mode_valid,
++            };"
++
++            CFLAGS="$CFLAGS -Werror=incompatible-pointer-types" compile_check_conftest "$CODE" "NV_DRM_CONNECTOR_HELPER_FUNCS_MODE_VALID_HAS_CONST_MODE_ARG" "" "types"
++        ;;
++
++        # When adding a new conftest entry, please use the correct format for
++        # specifying the relevant upstream Linux kernel commit.  Please
++        # avoid specifying -rc kernels, and only use SHAs that actually exist
++        # in the upstream Linux kernel git repository.
++        #
++        # Added|Removed|etc by commit <short-sha> ("<commit message") in
++        # <kernel-version>.
++
++        *)
++            # Unknown test name given
++            echo "Error: unknown conftest '$1' requested" >&2
++            exit 1
+         ;;
+     esac
+ }
+@@ -4728,7 +5110,7 @@
+         kernel_cc_minor=`echo ${kernel_cc_version} | cut -d '.' -f 2`
+ 
+         echo "
+-        #if (__GNUC__ != ${kernel_cc_major}) || (__GNUC_MINOR__ != ${kernel_cc_minor})
++        #if (__GNUC__ != ${kernel_cc_major}) || ((__GNUC__ < 5) && (__GNUC_MINOR__ != ${kernel_cc_minor}))
+         #error \"cc version mismatch\"
+         #endif
+         " > conftest$$.c
+@@ -4970,7 +5352,7 @@
+ 
+         if [ -n "$VGX_BUILD" ]; then
+             if [ -f /proc/xen/capabilities ]; then
+-                if [ "`cat /proc/xen/capabilities`" == "control_d" ]; then
++                if [ "`cat /proc/xen/capabilities`" = "control_d" ]; then
+                     exit 0
+                 fi
+             else
+@@ -5040,7 +5422,7 @@
+ 
+         HASH=$(get_configuration_option CONFIG_MODULE_SIG_HASH)
+ 
+-        if [ $? -eq 0 ] && [ -n $HASH ]; then
++        if [ $? -eq 0 ] && [ -n "$HASH" ]; then
+             echo $HASH
+             exit 0
+         else
+--- a/nvidia/nv-acpi.c
++++ b/nvidia/nv-acpi.c
+@@ -23,10 +23,12 @@
+ 
+ static int         nv_acpi_add             (struct acpi_device *);
+ 
+-#if !defined(NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT) || (NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT == 2)
+-static int         nv_acpi_remove_two_args(struct acpi_device *device, int type);
++#if !defined(NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT)
++static void        nv_acpi_remove(struct acpi_device *device);
++#elif (NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT == 2)
++static int         nv_acpi_remove(struct acpi_device *device, int type);
+ #else
+-static int         nv_acpi_remove_one_arg(struct acpi_device *device);
++static int         nv_acpi_remove(struct acpi_device *device);
+ #endif
+ 
+ static void        nv_acpi_event           (acpi_handle, u32, void *);
+@@ -73,11 +75,7 @@
+ #endif
+     .ops = {
+         .add = nv_acpi_add,
+-#if !defined(NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT) || (NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT == 2)
+-        .remove = nv_acpi_remove_two_args,
+-#else
+-        .remove = nv_acpi_remove_one_arg,
+-#endif
++        .remove = nv_acpi_remove,
+ #if defined(NV_ACPI_DEVICE_OPS_HAS_MATCH)
+         .match = nv_acpi_match,
+ #endif
+@@ -331,10 +329,12 @@
+     return 0;
+ }
+ 
+-#if !defined(NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT) || (NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT == 2)
+-static int nv_acpi_remove_two_args(struct acpi_device *device, int type)
++#if !defined(NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT)
++static void nv_acpi_remove(struct acpi_device *device)
++#elif (NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT == 2)
++static int nv_acpi_remove(struct acpi_device *device, int type)
+ #else
+-static int nv_acpi_remove_one_arg(struct acpi_device *device)
++static int nv_acpi_remove(struct acpi_device *device)
+ #endif
+ {
+     /*
+@@ -385,7 +385,9 @@
+         device->driver_data = NULL;
+     }
+ 
++#if defined(NV_ACPI_DEVICE_OPS_REMOVE_ARGUMENT_COUNT)
+     return status;
++#endif
+ }
+ 
+ static void nv_acpi_event(acpi_handle handle, u32 event_type, void *data)
+@@ -671,7 +673,9 @@
+ 
+ void NV_API_CALL nv_acpi_methods_uninit(void)
+ {
++#if defined(NV_ACPI_BUS_GET_DEVICE_PRESENT)
+     struct acpi_device *device = NULL;
++#endif
+ 
+     nvif_handle = NULL;
+     wmmx_handle = NULL;
+--- a/nvidia/nv-dma.c
++++ b/nvidia/nv-dma.c
+@@ -221,7 +221,7 @@
+     os_free_mem(dma_map->mapping.discontig.submaps);
+ }
+ 
+-void nv_load_dma_map_scatterlist(
++static void nv_load_dma_map_scatterlist(
+     nv_dma_map_t *dma_map,
+     NvU64 *va_array
+ )
+--- a/nvidia/nv-frontend.c
++++ b/nvidia/nv-frontend.c
+@@ -40,9 +40,6 @@
+ #if defined(CONFIG_PROC_FS)
+ static struct proc_dir_entry *nv_proc_topdir;
+ #endif
+-#else
+-int nvidia_init_module(void);
+-void nvidia_exit_module(void);
+ #endif
+ 
+ /* EXPORTS to Linux Kernel */
+--- a/nvidia/nv-frontend.h
++++ b/nvidia/nv-frontend.h
+@@ -31,4 +31,7 @@
+ int nvidia_frontend_add_device(nvidia_module_t *, nv_linux_state_t *);
+ int nvidia_frontend_remove_device(nvidia_module_t *, nv_linux_state_t *);
+ 
++int nvidia_init_module(void);
++void nvidia_exit_module(void);
++
+ #endif
+--- a/nvidia/nv-gpu-numa.c
++++ b/nvidia/nv-gpu-numa.c
+@@ -140,7 +140,7 @@
+ // This is a callback for iterate_dir. The callback records the range of memory
+ // block IDs assigned to this NUMA node. The return values are Linux kernel
+ // errno values, because the caller is Linux's iterate_dir() routine.
+-static int filldir_get_memblock_id(struct dir_context *ctx,
++static bool filldir_get_memblock_id(struct dir_context *ctx,
+                                    const char *name,
+                                    int name_len,
+                                    loff_t offset,
+--- a/nvidia/nv-ibmnpu.c
++++ b/nvidia/nv-ibmnpu.c
+@@ -25,9 +25,9 @@
+  * nv-ibmnpu.c - interface with the ibmnpu (IBM NVLink Processing Unit) "module"
+  */
+ #include "nv-linux.h"
++#include "nv-ibmnpu.h"
+ 
+ #if defined(NVCPU_PPC64LE)
+-#include "nv-ibmnpu.h"
+ 
+ #include "nvlink_common.h"
+ #include "nvlink_errors.h"
+--- a/nvidia/nv-instance.c
++++ b/nvidia/nv-instance.c
+@@ -13,6 +13,7 @@
+ #include "nv-linux.h"
+ #include "nv-frontend.h"
+ #include "nv-pci-table.h"
++#include "nv-instance.h"
+ 
+ #define MODULE_BASE_NAME "nvidia"
+ #define MODULE_INSTANCE_NUMBER 0
+--- a/nvidia/nv-kthread-q-selftest.c
++++ b/nvidia/nv-kthread-q-selftest.c
+@@ -71,7 +71,7 @@
+ #define NUM_Q_ITEMS_IN_MULTITHREAD_TEST (NUM_TEST_Q_ITEMS * NUM_TEST_KTHREADS)
+ 
+ // This exists in order to have a function to place a breakpoint on:
+-void on_nvq_assert(void)
++static void on_nvq_assert(void)
+ {
+     (void)NULL;
+ }
+--- a/nvidia/nv-kthread-q.c
++++ b/nvidia/nv-kthread-q.c
+@@ -241,6 +241,7 @@
+ }
+ 
+ 
++static
+ void _raw_q_flush(nv_kthread_q_t *q)
+ {
+     nv_kthread_q_item_t q_item;
+--- a/nvidia/nv-mmap.c
++++ b/nvidia/nv-mmap.c
+@@ -261,6 +261,7 @@
+         case NV_MEMORY_CACHED:
+             if (NV_ALLOW_CACHING(memory_type))
+                 break;
++            __attribute__((__fallthrough__));
+         default:
+             nv_printf(NV_DBG_ERRORS,
+                 "NVRM: VM: cache type %d not supported for memory type %d!\n",
+@@ -270,7 +271,7 @@
+     return 0;
+ }
+ 
+-int static nvidia_mmap_peer_io(
++static int nvidia_mmap_peer_io(
+     struct vm_area_struct *vma,
+     nv_alloc_t *at,
+     NvU64 page_index,
+@@ -291,7 +292,7 @@
+     return ret;
+ }
+ 
+-int static nvidia_mmap_sysmem(
++static int nvidia_mmap_sysmem(
+     struct vm_area_struct *vma,
+     nv_alloc_t *at,
+     NvU64 page_index,
+@@ -471,7 +472,7 @@
+             }
+         }
+ 
+-        vma->vm_flags |= VM_IO;
++        nv_vm_flags_set(vma, VM_IO);
+     }
+     else
+     {
+@@ -533,15 +534,15 @@
+ 
+         NV_PRINT_AT(NV_DBG_MEMINFO, at);
+ 
+-        vma->vm_flags |= (VM_IO | VM_LOCKED | VM_RESERVED);
+-        vma->vm_flags |= (VM_DONTEXPAND | VM_DONTDUMP);
++        nv_vm_flags_set(vma, VM_IO | VM_LOCKED | VM_RESERVED);
++        nv_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+     }
+ 
+     if ((prot & NV_PROTECT_WRITEABLE) == 0)
+     {
+         vma->vm_page_prot = NV_PGPROT_READ_ONLY(vma->vm_page_prot);
+-        vma->vm_flags &= ~VM_WRITE;
+-        vma->vm_flags &= ~VM_MAYWRITE;
++        nv_vm_flags_clear(vma, VM_WRITE);
++        nv_vm_flags_clear(vma, VM_MAYWRITE);
+     }
+ 
+     vma->vm_ops = &nv_vm_ops;
+--- a/nvidia/nv-procfs.c
++++ b/nvidia/nv-procfs.c
+@@ -426,7 +426,7 @@
+ /*
+  * Forwards error to nv_log_error which exposes data to vendor callback
+  */
+-void
++static void
+ exercise_error_forwarding_va(
+     nv_state_t *nv,
+     NvU32 err,
+--- a/nvidia/nv-vtophys.c
++++ b/nvidia/nv-vtophys.c
+@@ -28,7 +28,7 @@
+ #endif
+ 
+     /* direct-mapped kernel address */
+-    if (virt_addr_valid(address))
++    if (virt_addr_valid((void *)address))
+         return __pa(address);
+ 
+     nv_printf(NV_DBG_ERRORS,
+--- a/nvidia/nv.c
++++ b/nvidia/nv.c
+@@ -32,7 +32,11 @@
+ #include "nv-kthread-q.h"
+ #include "nv-pat.h"
+ 
+-#if !defined(CONFIG_RETPOLINE)
++/*
++ * Commit aefb2f2e619b ("x86/bugs: Rename CONFIG_RETPOLINE =>
++ * CONFIG_MITIGATION_RETPOLINE) in v6.8 renamed CONFIG_RETPOLINE.
++ */
++#if !defined(CONFIG_RETPOLINE) && !defined(CONFIG_MITIGATION_RETPOLINE)
+ #include "nv-retpoline.h"
+ #endif
+ 
+@@ -64,6 +68,43 @@
+  */
+ 
+ static NvU32 num_nv_devices = 0;
++
++/* Exact GF117 Acer1025:0821 thermal policy. Native comparators/clock gating
++ * were functionally tested cold, with live CUDA contexts and full verification.
++ *95C: native work-rate reduction;103C: deep native thermal limiting.
++ *104C: retain phase5 emergency trip (factory106C minus2), never raise it110C.
++ * No IRQ mask, fan/voltage/PLL/calibration change. Apply after RM init/D0 only.
++ */
++static void gf117_apply_thermal_policy(nv_state_t *nv, nv_linux_state_t *nvl)
++{
++    static const struct {u32 offset, stock, target;} policy[] = {
++        {0x204d8,101,95}, {0x204c0,104,103}, {0x20480,106,104}
++    };
++    unsigned int i;
++    if (!nvl->dev || nvl->dev->vendor != 0x10de ||
++        nvl->dev->device != 0x1140 || nvl->dev->subsystem_vendor != 0x1025 ||
++        nvl->dev->subsystem_device != 0x0821 || !nv->regs || !nv->regs->map)
++        return;
++    for (i=0;i<sizeof(policy)/sizeof(policy[0]);i++)
++    {
++        void __iomem *reg=(void __iomem *)((char __iomem *)nv->regs->map+policy[i].offset);
++        u32 before=readl(reg),after;
++        if(before==policy[i].target)continue;
++        if(before!=policy[i].stock)
++        {
++            nv_printf(NV_DBG_WARNINGS,
++                "NVRM: GF117 thermal policy skips0x%x unexpected0x%x; no value raised.\n",policy[i].offset,before);
++            continue;
++        }
++        writel(policy[i].target,reg);after=readl(reg);
++        if(after!=policy[i].target)
++            nv_printf(NV_DBG_ERRORS,
++                "NVRM: GF117 thermal policy readback0x%x=%u expected%u.\n",policy[i].offset,after,policy[i].target);
++        else
++            nv_printf(NV_DBG_INFO,"NVRM: GF117 native thermal0x%x %u->%uC.\n",policy[i].offset,before,after);
++    }
++}
++
+ NvU32 num_probed_nv_devices = 0;
+ 
+ NvU32 nv_assign_gpu_count = 0;
+@@ -776,6 +817,13 @@
+     nv_state_t *nv = NV_STATE_PTR(&nv_ctl_device);
+     nvidia_stack_t *sp = NULL;
+ 
++#ifdef CONFIG_X86_KERNEL_IBT
++    if (cpu_feature_enabled(X86_FEATURE_IBT)) {
++        printk(KERN_ERR "NVRM: This NVIDIA driver version is incompatible with IBT. Try booting with ibt=off.");
++        return -EINVAL;
++    }
++#endif
++
+     if (nv_multiple_kernel_modules)
+     {
+         nv_printf(NV_DBG_INFO, "NVRM: nvidia module instance %d\n",
+@@ -1633,6 +1681,8 @@
+         goto failed;
+     }
+ 
++    gf117_apply_thermal_policy(nv, nvl);
++
+     if (!NV_IS_GVI_DEVICE(nv))
+     {
+         NvU8 *uuid;
+@@ -3514,7 +3564,7 @@
+ 
+     nv_printf(NV_DBG_INFO, "NVRM: stopping rc timer\n");
+     nv->rc_timer_enabled = 0;
+-    del_timer_sync(&nvl->rc_timer.kernel_timer);
++    nv_timer_delete_sync(&nvl->rc_timer.kernel_timer);
+     nv_printf(NV_DBG_INFO, "NVRM: rc timer stopped\n");
+ 
+     return 0;
+@@ -4206,6 +4256,8 @@
+             if (status != NV_OK)
+                 break;
+             status = rm_power_management(sp, nv, 0, power_state);
++            if (status == NV_OK)
++                gf117_apply_thermal_policy(nv, nvl);
+             break;
+ 
+         default:
+--- a/nvidia/nvidia.Kbuild
++++ b/nvidia/nvidia.Kbuild
+@@ -40,9 +40,6 @@
+ NVIDIA_BINARY_OBJECT := $(src)/nvidia/nv-kernel.o_binary
+ NVIDIA_BINARY_OBJECT_O := nvidia/nv-kernel.o
+ 
+-quiet_cmd_symlink = SYMLINK $@
+- cmd_symlink = ln -sf $< $@
+-
+ targets += $(NVIDIA_BINARY_OBJECT_O)
+ 
+ $(obj)/$(NVIDIA_BINARY_OBJECT_O): $(NVIDIA_BINARY_OBJECT) FORCE
+@@ -105,7 +102,7 @@
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += remap_pfn_range
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += hash__remap_4k_pfn
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += follow_pfn
+-NV_CONFTEST_FUNCTION_COMPILE_TESTS += vmap
++#NV_CONFTEST_FUNCTION_COMPILE_TESTS += vmap
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += set_pages_uc
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += list_is_first
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += set_memory_uc
+@@ -127,7 +124,7 @@
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += pci_domain_nr
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_mapping_error
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += sg_alloc_table
+-NV_CONFTEST_FUNCTION_COMPILE_TESTS += sg_init_table
++#NV_CONFTEST_FUNCTION_COMPILE_TESTS += sg_init_table
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += pci_get_domain_bus_and_slot
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += get_num_physpages
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += efi_enabled
+@@ -165,13 +162,15 @@
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += ktime_get_real_ts64
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += ioremap_nocache
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += vga_tryget
+-NV_CONFTEST_FUNCTION_COMPILE_TESTS += unsafe_follow_pfn
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += acpi_bus_get_device
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += acpi_video_backlight_use_native
+ 
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_gpl_of_node_to_nid
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_swiotlb_map_sg_attrs
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_swiotlb_dma_ops
++NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_screen_info
++NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_gpl_screen_info
++NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_timer_delete_sync
+ 
+ NV_CONFTEST_TYPE_COMPILE_TESTS += i2c_adapter
+ NV_CONFTEST_TYPE_COMPILE_TESTS += pm_message_t
+@@ -209,6 +208,7 @@
+ NV_CONFTEST_TYPE_COMPILE_TESTS += vmalloc_has_pgprot_t_arg
+ NV_CONFTEST_TYPE_COMPILE_TESTS += pci_dev_has_skip_bus_pm
+ NV_CONFTEST_TYPE_COMPILE_TESTS += pci_channel_state
++NV_CONFTEST_TYPE_COMPILE_TESTS += vm_area_struct_has_const_vm_flags
+ 
+ NV_CONFTEST_GENERIC_COMPILE_TESTS += dom0_kernel_present
+ NV_CONFTEST_GENERIC_COMPILE_TESTS += nvidia_vgpu_kvm_build
+--- a/nvidia/nvlink_linux.c
++++ b/nvidia/nvlink_linux.c
+@@ -27,6 +27,7 @@
+ #include "nvlink_linux.h"
+ #include "nvlink_errors.h"
+ #include "nvlink_export.h"
++#include "nvlink_proto.h"
+ #include "nv-linux.h"
+ #include "nv-procfs.h"
+ #include "nv-time.h"
+--- a/nvidia/os-interface.c
++++ b/nvidia/os-interface.c
+@@ -1123,7 +1123,24 @@
+     NvU16 *pFbPitch
+ )
+ {
+-#if (defined(NVCPU_X86) || defined(NVCPU_X86_64))
++    /*
++     * If the screen info is not found in the registered FBs then fallback
++     * to the screen_info structure.
++     *
++     * The SYSFB_SIMPLEFB option, if enabled, marks VGA/VBE/EFI framebuffers as
++     * generic framebuffers so the new generic system-framebuffer drivers can
++     * be used instead. DRM_SIMPLEDRM drives the generic system-framebuffers
++     * device created by SYSFB_SIMPLEFB.
++     *
++     * SYSFB_SIMPLEFB registers a dummy framebuffer which does not contain the
++     * information required by os_get_screen_info(), therefore you need to
++     * fall back onto the screen_info structure.
++     *
++     * After commit b8466fe82b79 ("efi: move screen_info into efi init code")
++     * in v6.7, 'screen_info' is exported as GPL licensed symbol for ARM64.
++     */
++
++#if NV_CHECK_EXPORT_SYMBOL(screen_info)
+     //
+     // If there is not a framebuffer console, return 0 size.
+     //
+--- a/nvidia/os-mlock.c
++++ b/nvidia/os-mlock.c
+@@ -18,10 +18,10 @@
+                                 unsigned long address,
+                                 unsigned long *pfn)
+ {
+-#if defined(NV_UNSAFE_FOLLOW_PFN_PRESENT)
+-    return unsafe_follow_pfn(vma, address, pfn);
++#if defined(NV_FOLLOW_PFN_PRESENT)
++    return follow_pfn(vma, address, pfn);
+ #else
+-    return follow_pfn(vma, address, pfn);
++    return -1;
+ #endif
+ }
+ 
+@@ -107,7 +107,6 @@
+     struct mm_struct *mm = current->mm;
+     struct page **user_pages;
+     NvU64 i, pinned;
+-    NvBool write = 1, force = 0;
+     int ret;
+ 
+     if (!NV_MAY_SLEEP())
+@@ -128,7 +127,7 @@
+ 
+     nv_mmap_read_lock(mm);
+     ret = NV_GET_USER_PAGES((unsigned long)address,
+-                            page_count, write, force, user_pages, NULL);
++                            page_count, FOLL_WRITE, user_pages, NULL);
+     nv_mmap_read_unlock(mm);
+     pinned = ret;
+ 
+--- a/nvidia-drm/nvidia-drm-connector.c
++++ b/nvidia-drm/nvidia-drm-connector.c
+@@ -42,6 +42,7 @@
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_edid.h>
+ 
+ static void nv_drm_connector_destroy(struct drm_connector *connector)
+ {
+@@ -98,7 +99,11 @@
+             break;
+     }
+ 
++#if defined(NV_DRM_CONNECTOR_HAS_OVERRIDE_EDID)
+     if (connector->override_edid) {
++#else
++    if (drm_edid_override_connector_update(connector) > 0) {
++#endif
+         const struct drm_property_blob *edid = connector->edid_blob_ptr;
+ 
+         if (edid->length <= sizeof(pDetectParams->edid.buffer)) {
+@@ -291,8 +296,12 @@
+     return count;
+ }
+ 
+-static int nv_drm_connector_mode_valid(struct drm_connector    *connector,
++static enum drm_mode_status nv_drm_connector_mode_valid(struct drm_connector    *connector,
++#if defined(NV_DRM_CONNECTOR_HELPER_FUNCS_MODE_VALID_HAS_CONST_MODE_ARG)
++                                       const struct drm_display_mode *mode)
++#else
+                                        struct drm_display_mode *mode)
++#endif
+ {
+     struct drm_device *dev = connector->dev;
+     struct nv_drm_device *nv_dev = to_nv_device(dev);
+--- a/nvidia-drm/nvidia-drm-drv.c
++++ b/nvidia-drm/nvidia-drm-drv.c
+@@ -87,6 +87,7 @@
+ 
+ #if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+ 
++#if defined(NV_DRM_OUTPUT_POLL_CHANGED_PRESENT)
+ static void nv_drm_output_poll_changed(struct drm_device *dev)
+ {
+     struct drm_connector *connector = NULL;
+@@ -130,6 +131,7 @@
+     nv_drm_connector_list_iter_end(&conn_iter);
+ #endif
+ }
++#endif /* NV_DRM_OUTPUT_POLL_CHANGED_PRESENT */
+ 
+ static struct drm_framebuffer *nv_drm_framebuffer_create(
+     struct drm_device *dev,
+@@ -167,7 +169,9 @@
+     .atomic_check  = nv_drm_atomic_check,
+     .atomic_commit = nv_drm_atomic_commit,
+ 
++    #if defined(NV_DRM_OUTPUT_POLL_CHANGED_PRESENT)
+     .output_poll_changed = nv_drm_output_poll_changed,
++    #endif
+ };
+ 
+ static void nv_drm_event_callback(const struct NvKmsKapiEvent *event)
+@@ -239,10 +243,6 @@
+     dev->mode_config.preferred_depth = 24;
+     dev->mode_config.prefer_shadow = 1;
+ 
+-    /* Currently unused. Update when needed. */
+-
+-    dev->mode_config.fb_base = 0;
+-
+     dev->mode_config.async_page_flip = false;
+ 
+     /* Initialize output polling support */
+@@ -648,6 +648,10 @@
+     .read           = drm_read,
+ 
+     .llseek         = noop_llseek,
++
++#if defined(NV_FILE_OPERATIONS_FOP_UNSIGNED_OFFSET_PRESENT)
++    .fop_flags   = FOP_UNSIGNED_OFFSET,
++#endif
+ };
+ 
+ static const struct drm_ioctl_desc nv_drm_ioctls[] = {
+@@ -676,9 +680,21 @@
+                       DRM_RENDER_ALLOW|DRM_UNLOCKED),
+ #endif
+ 
++    /*
++     * DRM_UNLOCKED is implicit for all non-legacy DRM driver IOCTLs since Linux
++     * v4.10 commit fa5386459f06 "drm: Used DRM_LEGACY for all legacy functions"
++     * (Linux v4.4 commit ea487835e887 "drm: Enforce unlocked ioctl operation
++     * for kms driver ioctls" previously did it only for drivers that set the
++     * DRM_MODESET flag), so this will race with SET_CLIENT_CAP. Linux v4.11
++     * commit dcf727ab5d17 "drm: setclientcap doesn't need the drm BKL" also
++     * removed locking from SET_CLIENT_CAP so there is no use attempting to lock
++     * manually. The latter commit acknowledges that this can expose userspace
++     * to inconsistent behavior when racing with itself, but accepts that risk.
++     */
+     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CLIENT_CAPABILITY,
+                       nv_drm_get_client_capability_ioctl,
+                       0),
++
+ #if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CRTC_CRC32,
+                       nv_drm_get_crtc_crc32_ioctl,
+@@ -701,7 +717,19 @@
+     .ioctls                 = nv_drm_ioctls,
+     .num_ioctls             = ARRAY_SIZE(nv_drm_ioctls),
+ 
++/*
++ * linux-next commit 71a7974ac701 ("drm/prime: Unexport helpers for fd/handle
++ * conversion") unexports drm_gem_prime_handle_to_fd() and
++ * drm_gem_prime_fd_to_handle().
++ *
++ * Prior linux-next commit 6b85aa68d9d5 ("drm: Enable PRIME import/export for
++ * all drivers") made these helpers the default when .prime_handle_to_fd /
++ * .prime_fd_to_handle are unspecified, so it's fine to just skip specifying
++ * them if the helpers aren't present.
++ */
++#if NV_IS_EXPORT_SYMBOL_PRESENT_drm_gem_prime_handle_to_fd
+     .prime_handle_to_fd     = drm_gem_prime_handle_to_fd,
++#endif
+ 
+ #if defined(NV_DRM_DRIVER_HAS_GEM_PRIME_CALLBACKS)
+     .gem_prime_export       = nv_drm_gem_prime_export,
+@@ -730,7 +758,10 @@
+     .name                   = "nvidia-drm",
+ 
+     .desc                   = "NVIDIA DRM driver",
++
++#if defined(NV_DRM_DRIVER_HAS_DATE)
+     .date                   = "20160202",
++#endif
+ 
+ #if defined(NV_DRM_DRIVER_HAS_DEVICE_LIST)
+     .device_list            = LIST_HEAD_INIT(nv_drm_driver.device_list),
+@@ -762,7 +793,9 @@
+ 
+     nv_drm_driver.dumb_create      = nv_drm_dumb_create;
+     nv_drm_driver.dumb_map_offset  = nv_drm_dumb_map_offset;
++#if defined(NV_DRM_DRIVER_HAS_DUMB_DESTROY)
+     nv_drm_driver.dumb_destroy     = nv_drm_dumb_destroy;
++#endif /* NV_DRM_DRIVER_HAS_DUMB_DESTROY */
+ 
+ #if defined(NV_DRM_DRIVER_HAS_GEM_PRIME_CALLBACKS)
+     nv_drm_driver.gem_vm_ops       = &nv_drm_gem_vma_ops;
+--- a/nvidia-drm/nvidia-drm-fb.c
++++ b/nvidia-drm/nvidia-drm-fb.c
+@@ -29,6 +29,7 @@
+ #include "nvidia-drm-fb.h"
+ #include "nvidia-drm-utils.h"
+ #include "nvidia-drm-gem.h"
++#include "nvidia-drm-helper.h"
+ 
+ #include <drm/drm_crtc_helper.h>
+ 
+--- a/nvidia-drm/nvidia-drm-gem-nvkms-memory.c
++++ b/nvidia-drm/nvidia-drm-gem-nvkms-memory.c
+@@ -226,12 +226,14 @@
+     return ret;
+ }
+ 
++#if defined(NV_DRM_DRIVER_HAS_DUMB_DESTROY)
+ int nv_drm_dumb_destroy(struct drm_file *file,
+                         struct drm_device *dev,
+                         uint32_t handle)
+ {
+     return drm_gem_handle_delete(file, handle);
+ }
++#endif /* NV_DRM_DRIVER_HAS_DUMB_DESTROY */
+ 
+ /* XXX Move these vma operations to os layer */
+ 
+--- a/nvidia-drm/nvidia-drm-gem-nvkms-memory.h
++++ b/nvidia-drm/nvidia-drm-gem-nvkms-memory.h
+@@ -79,9 +79,11 @@
+                            struct drm_device *dev, uint32_t handle,
+                            uint64_t *offset);
+ 
++#if defined(NV_DRM_DRIVER_HAS_DUMB_DESTROY)
+ int nv_drm_dumb_destroy(struct drm_file *file,
+                         struct drm_device *dev,
+                         uint32_t handle);
++#endif /* NV_DRM_DRIVER_HAS_DUMB_DESTROY */
+ 
+ extern const struct vm_operations_struct nv_drm_gem_vma_ops;
+ 
+--- a/nvidia-drm/nvidia-drm-helper.h
++++ b/nvidia-drm/nvidia-drm-helper.h
+@@ -436,6 +436,19 @@
+ 
+ #endif /* defined(NV_DRM_ATOMIC_MODESET_AVAILABLE) */
+ 
++/*
++ * DRM_UNLOCKED was removed with linux-next commit 2798ffcc1d6a ("drm: Remove
++ * locking for legacy ioctls and DRM_UNLOCKED"), but it was previously made
++ * implicit for all non-legacy DRM driver IOCTLs since Linux v4.10 commit
++ * fa5386459f06 "drm: Used DRM_LEGACY for all legacy functions" (Linux v4.4
++ * commit ea487835e887 "drm: Enforce unlocked ioctl operation for kms driver
++ * ioctls" previously did it only for drivers that set the DRM_MODESET flag), so
++ * it was effectively a no-op anyway.
++ */
++#if !defined(NV_DRM_UNLOCKED_IOCTL_FLAG_PRESENT)
++#define DRM_UNLOCKED 0
++#endif
++
+ #endif /* defined(NV_DRM_AVAILABLE) */
+ 
+ #endif /* __NVIDIA_DRM_HELPER_H__ */
+--- a/nvidia-drm/nvidia-drm-linux.c
++++ b/nvidia-drm/nvidia-drm-linux.c
+@@ -103,8 +103,6 @@
+ {
+     struct mm_struct *mm = current->mm;
+     struct page **user_pages;
+-    const int write = 1;
+-    const int force = 0;
+     int pages_pinned;
+ 
+     user_pages = nv_drm_calloc(pages_count, sizeof(*user_pages));
+@@ -115,7 +113,7 @@
+ 
+     nv_mmap_read_lock(mm);
+ 
+-    pages_pinned = NV_GET_USER_PAGES(address, pages_count, write, force,
++    pages_pinned = NV_GET_USER_PAGES(address, pages_count, FOLL_WRITE,
+                                      user_pages, NULL);
+     nv_mmap_read_unlock(mm);
+ 
+--- a/nvidia-drm/nvidia-drm.Kbuild
++++ b/nvidia-drm/nvidia-drm.Kbuild
+@@ -51,6 +51,7 @@
+ NV_CONFTEST_GENERIC_COMPILE_TESTS += drm_atomic_available
+ NV_CONFTEST_GENERIC_COMPILE_TESTS += is_export_symbol_gpl_refcount_inc
+ NV_CONFTEST_GENERIC_COMPILE_TESTS += is_export_symbol_gpl_refcount_dec_and_test
++NV_CONFTEST_GENERIC_COMPILE_TESTS += is_export_symbol_present_drm_gem_prime_handle_to_fd
+ 
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += drm_dev_unref
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += drm_reinit_primary_mode_group
+@@ -106,3 +107,10 @@
+ NV_CONFTEST_TYPE_COMPILE_TESTS += dma_resv_add_fence
+ NV_CONFTEST_TYPE_COMPILE_TESTS += dma_resv_reserve_fences
+ NV_CONFTEST_TYPE_COMPILE_TESTS += reservation_object_reserve_shared_has_num_fences_arg
++NV_CONFTEST_TYPE_COMPILE_TESTS += drm_connector_has_override_edid
++NV_CONFTEST_TYPE_COMPILE_TESTS += drm_driver_has_dumb_destroy
++NV_CONFTEST_TYPE_COMPILE_TESTS += drm_unlocked_ioctl_flag_present
++NV_CONFTEST_TYPE_COMPILE_TESTS += drm_output_poll_changed
++NV_CONFTEST_TYPE_COMPILE_TESTS += drm_driver_has_date
++NV_CONFTEST_TYPE_COMPILE_TESTS += file_operations_fop_unsigned_offset_present
++NV_CONFTEST_TYPE_COMPILE_TESTS += drm_connector_helper_funcs_mode_valid_has_const_mode_arg
+--- a/nvidia-modeset/nvidia-modeset-linux.c
++++ b/nvidia-modeset/nvidia-modeset-linux.c
+@@ -36,8 +36,13 @@
+ #include "nv-kthread-q.h"
+ 
+ #include "nv-time.h"
+-
+-#if !defined(CONFIG_RETPOLINE)
++#include "nv-timer.h"
++
++/*
++ * Commit aefb2f2e619b ("x86/bugs: Rename CONFIG_RETPOLINE =>
++ * CONFIG_MITIGATION_RETPOLINE) in v6.8 renamed CONFIG_RETPOLINE.
++ */
++#if !defined(CONFIG_RETPOLINE) && !defined(CONFIG_MITIGATION_RETPOLINE)
+ #include "nv-retpoline.h"
+ #endif
+ 
+@@ -68,9 +73,9 @@
+  */
+ static inline unsigned long NVKMS_USECS_TO_JIFFIES(NvU64 usec)
+ {
+-    unsigned long result = usec * HZ;
++    unsigned long long result = usec * HZ;
+     do_div(result, 1000000);
+-    return result;
++    return (unsigned long)result;
+ }
+ 
+ 
+@@ -495,7 +500,7 @@
+      * pending timers and than waiting for workqueue callbacks.
+      */
+     if (timer->kernel_timer_created) {
+-        del_timer_sync(&timer->kernel_timer);
++        nv_timer_delete_sync(&timer->kernel_timer);
+     }
+ 
+     down(&nvkms_lock);
+@@ -762,7 +767,7 @@
+     nvKmsKapiHandleEventQueueChange(device);
+ }
+ 
+-struct nvkms_per_open *nvkms_open_common(enum NvKmsClientType type,
++static struct nvkms_per_open *nvkms_open_common(enum NvKmsClientType type,
+                                          struct NvKmsKapiDevice *device,
+                                          int *status)
+ {
+@@ -814,6 +819,7 @@
+     return NULL;
+ }
+ 
++static
+ void NVKMS_API_CALL nvkms_close_common(struct nvkms_per_open *popen)
+ {
+     /*
+@@ -852,6 +858,7 @@
+     nvkms_free(popen, sizeof(*popen));
+ }
+ 
++static
+ int NVKMS_API_CALL nvkms_ioctl_common
+ (
+     struct nvkms_per_open *popen,
+@@ -1205,6 +1212,13 @@
+ {
+     int ret;
+ 
++#ifdef CONFIG_X86_KERNEL_IBT
++    if (cpu_feature_enabled(X86_FEATURE_IBT)) {
++        printk(KERN_ERR NVKMS_LOG_PREFIX "This NVIDIA driver version is incompatible with IBT. Try booting with ibt=off.");
++        return -EINVAL;
++    }
++#endif
++
+     ret = nvkms_alloc_rm();
+ 
+     if (ret != 0) {
+@@ -1266,7 +1280,11 @@
+              * completion, and we wait for queue completion with
+              * nv_kthread_q_stop below.
+              */
++#if !defined(NV_BSD) && NV_IS_EXPORT_SYMBOL_PRESENT_timer_delete_sync
++            if (timer_delete_sync(&timer->kernel_timer) == 1) {
++#else
+             if (del_timer_sync(&timer->kernel_timer) == 1) {
++#endif
+                 /*  We've deactivated timer so we need to clean after it */
+                 list_del(&timer->timers_list);
+                 
+--- a/nvidia-modeset/nvidia-modeset.Kbuild
++++ b/nvidia-modeset/nvidia-modeset.Kbuild
+@@ -37,9 +37,6 @@
+ 
+ NVIDIA_MODESET_BINARY_OBJECT := $(src)/nvidia-modeset/nv-modeset-kernel.o_binary
+ NVIDIA_MODESET_BINARY_OBJECT_O := nvidia-modeset/nv-modeset-kernel.o
+-
+-quiet_cmd_symlink = SYMLINK $@
+-cmd_symlink = ln -sf $< $@
+ 
+ targets += $(NVIDIA_MODESET_BINARY_OBJECT_O)
+ 
+@@ -94,3 +91,4 @@
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += proc_remove
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += timer_setup
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += do_gettimeofday
++NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_timer_delete_sync
+--- a/nvidia-uvm/nvidia-uvm.Kbuild
++++ b/nvidia-uvm/nvidia-uvm.Kbuild
+@@ -91,7 +91,7 @@
+ 
+ NV_OBJECTS_DEPEND_ON_CONFTEST += $(NVIDIA_UVM_OBJECTS)
+ 
+-NV_CONFTEST_FUNCTION_COMPILE_TESTS += remap_page_range
++#NV_CONFTEST_FUNCTION_COMPILE_TESTS += remap_page_range
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += remap_pfn_range
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += vm_insert_page
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += kmem_cache_create
+@@ -136,3 +136,4 @@
+ NV_CONFTEST_TYPE_COMPILE_TESTS += pnv_npu2_init_context
+ NV_CONFTEST_TYPE_COMPILE_TESTS += kmem_cache_has_kobj_remove_work
+ NV_CONFTEST_TYPE_COMPILE_TESTS += sysfs_slab_unlink
++NV_CONFTEST_TYPE_COMPILE_TESTS += vm_area_struct_has_const_vm_flags
+--- a/nvidia-uvm/uvm.h
++++ b/nvidia-uvm/uvm.h
+@@ -1089,7 +1089,7 @@
+ // non-fault-capable HW engines.
+ //
+ // By default, all mappings to this VA range have read, write and atomic access
+-// and are uncached. This behavior can be overriden for GPUs by explicitly
++// and are uncached. This behavior can be overridden for GPUs by explicitly
+ // specifying the mapping and caching attributes through this API. At most one
+ // GPU may cache the allocation, in which case no other processor should write
+ // to it. These GPUs must have been registered via UvmRegisterGpu. These GPUs
+--- a/nvidia-uvm/uvm8.c
++++ b/nvidia-uvm/uvm8.c
+@@ -658,7 +658,7 @@
+     // Using VM_DONTCOPY would be nice, but madvise(MADV_DOFORK) can reset that
+     // so we have to handle vm_open on fork anyway. We could disable MADV_DOFORK
+     // with VM_IO, but that causes other mapping issues.
+-    vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND;
++    nv_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND);
+ 
+     vma->vm_ops = &uvm_vm_ops_managed;
+ 
+--- a/nvidia-uvm/uvm8_channel.c
++++ b/nvidia-uvm/uvm8_channel.c
+@@ -1137,7 +1137,7 @@
+     channel_print_pushes(channel, 0, NULL);
+ }
+ 
+-void uvm_channel_manager_print_pending_pushes(uvm_channel_manager_t *manager, struct seq_file *seq)
++static void channel_manager_print_pending_pushes(uvm_channel_manager_t *manager, struct seq_file *seq)
+ {
+     uvm_channel_t *channel;
+ 
+@@ -1166,7 +1166,7 @@
+ static int nv_procfs_read_manager_pending_pushes(struct seq_file *s, void *v)
+ {
+     uvm_channel_manager_t *manager = (uvm_channel_manager_t *)s->private;
+-    uvm_channel_manager_print_pending_pushes(manager, s);
++    channel_manager_print_pending_pushes(manager, s);
+     return 0;
+ }
+ 
+--- a/nvidia-uvm/uvm8_channel_test.c
++++ b/nvidia-uvm/uvm8_channel_test.c
+@@ -40,7 +40,7 @@
+ // increment a counter into an adjacent memory location in a buffer. And then
+ // verify that all the values are correct on the CPU.
+ // GK110+ is required for the CE semaphore reduction method.
+-NV_STATUS test_ordering(uvm_va_space_t *va_space)
++static NV_STATUS test_ordering(uvm_va_space_t *va_space)
+ {
+     NV_STATUS status;
+     uvm_gpu_t *gpu;
+@@ -295,12 +295,12 @@
+     gpu->ce_hal->memset_v_4(push, counter_gpu_va, value, count * sizeof(NvU32));
+ }
+ 
+-uvm_channel_type_t random_channel_type(uvm_test_rng_t *rng)
++static uvm_channel_type_t random_channel_type(uvm_test_rng_t *rng)
+ {
+     return (uvm_channel_type_t)uvm_test_rng_range_32(rng, 0, UVM_CHANNEL_TYPE_COUNT - 1);
+ }
+ 
+-uvm_gpu_t *random_gpu(uvm_test_rng_t *rng, uvm_processor_mask_t *mask)
++static uvm_gpu_t *random_gpu(uvm_test_rng_t *rng, const uvm_processor_mask_t *mask)
+ {
+     uvm_gpu_t *gpu;
+     NvU32 gpu_count = uvm_processor_mask_get_gpu_count(mask);
+@@ -314,7 +314,7 @@
+ }
+ 
+ 
+-void test_memset_rm_mem(uvm_push_t *push, uvm_rm_mem_t *rm_mem, NvU32 value)
++static void test_memset_rm_mem(uvm_push_t *push, uvm_rm_mem_t *rm_mem, NvU32 value)
+ {
+     uvm_gpu_t *gpu;
+     NvU64 gpu_va;
+@@ -336,8 +336,11 @@
+ // threads and contains some schedule() calls to help get as many threads
+ // through the init phase before other threads continue. It also has a random
+ // schedule() call in the main loop scheduling GPU work.
+-NV_STATUS stress_test_all_gpus_in_va(uvm_va_space_t *va_space, NvU32 num_streams, NvU32 iterations_per_stream,
+-                                     NvU32 seed, NvU32 verbose)
++static NV_STATUS stress_test_all_gpus_in_va(uvm_va_space_t *va_space,
++                                            NvU32 num_streams,
++                                            NvU32 iterations_per_stream,
++                                            NvU32 seed,
++                                            NvU32 verbose)
+ {
+     NV_STATUS status = NV_OK;
+     uvm_gpu_t *gpu;
+--- a/nvidia-uvm/uvm8_gpu.c
++++ b/nvidia-uvm/uvm8_gpu.c
+@@ -38,6 +38,7 @@
+ #include "ctrl2080mc.h"
+ #include "nv-kthread-q.h"
+ #include "uvm8_gpu_access_counters.h"
++#include "uvm8_test.h"
+ 
+ int uvm8_ats_mode = 0;
+ module_param(uvm8_ats_mode, int, S_IRUGO);
+--- a/nvidia-uvm/uvm8_gpu_replayable_faults.c
++++ b/nvidia-uvm/uvm8_gpu_replayable_faults.c
+@@ -35,6 +35,7 @@
+ #include "uvm8_procfs.h"
+ #include "uvm8_perf_thrashing.h"
+ #include "uvm8_gpu_non_replayable_faults.h"
++#include "uvm8_test.h"
+ 
+ // TODO: Bug 1881601: [uvm] Add fault handling overview for replayable and
+ // non-replayable faults
+--- a/nvidia-uvm/uvm8_gpu_semaphore_test.c
++++ b/nvidia-uvm/uvm8_gpu_semaphore_test.c
+@@ -54,7 +54,7 @@
+     return NV_OK;
+ }
+ 
+-NV_STATUS test_tracking(uvm_va_space_t *va_space)
++static NV_STATUS test_tracking(uvm_va_space_t *va_space)
+ {
+     NV_STATUS status;
+     uvm_gpu_tracking_semaphore_t tracking_sem;
+--- a/nvidia-uvm/uvm8_kepler_mmu.c
++++ b/nvidia-uvm/uvm8_kepler_mmu.c
+@@ -38,6 +38,7 @@
+ #include "uvm8_forward_decl.h"
+ #include "uvm8_gpu.h"
+ #include "uvm8_mmu.h"
++#include "uvm8_hal.h"
+ #include "uvm8_push_macros.h"
+ #include "hwref/kepler/gk104/dev_mmu.h"
+ 
+--- a/nvidia-uvm/uvm8_kvmalloc.c
++++ b/nvidia-uvm/uvm8_kvmalloc.c
+@@ -35,7 +35,7 @@
+ typedef struct
+ {
+     size_t alloc_size;
+-    uint8_t ptr[0];
++    uint8_t ptr[];
+ } uvm_vmalloc_hdr_t;
+ 
+ typedef struct
+--- a/nvidia-uvm/uvm8_map_external.c
++++ b/nvidia-uvm/uvm8_map_external.c
+@@ -126,7 +126,7 @@
+ 
+ static NV_STATUS uvm_pte_buffer_init(uvm_va_range_t *va_range,
+                                      uvm_gpu_t *gpu,
+-                                     uvm_map_rm_params_t *map_rm_params,
++                                     const uvm_map_rm_params_t *map_rm_params,
+                                      NvU32 page_size,
+                                      uvm_pte_buffer_t *pte_buffer)
+ {
+@@ -275,7 +275,7 @@
+ //
+ // If the mapped range ends on va_range->node.end, a TLB invalidate for upgrade
+ // is also issued.
+-NV_STATUS map_rm_pt_range(uvm_va_range_t *va_range,
++static NV_STATUS map_rm_pt_range(uvm_va_range_t *va_range,
+                                  uvm_page_tree_t *tree,
+                                  uvm_page_table_range_t *pt_range,
+                                  uvm_pte_buffer_t *pte_buffer,
+--- a/nvidia-uvm/uvm8_mmu.c
++++ b/nvidia-uvm/uvm8_mmu.c
+@@ -695,7 +695,7 @@
+     return status;
+ }
+ 
+-NV_STATUS try_get_ptes(uvm_page_tree_t *tree,
++static NV_STATUS try_get_ptes(uvm_page_tree_t *tree,
+                        NvU32 page_size,
+                        NvU64 start,
+                        NvLength size,
+--- a/nvidia-uvm/uvm8_mmu.h
++++ b/nvidia-uvm/uvm8_mmu.h
+@@ -76,7 +76,7 @@
+ 
+     // pointers to child directories on the host.
+     // this array is variable length, so it needs to be last to allow it to take up extra space
+-    uvm_page_directory_t *entries[0];
++    uvm_page_directory_t *entries[];
+ };
+ 
+ struct uvm_mmu_mode_hal_struct
+--- a/nvidia-uvm/uvm8_page_tree_test.c
++++ b/nvidia-uvm/uvm8_page_tree_test.c
+@@ -55,7 +55,7 @@
+         *(NvU64 *)phys_to_virt(dst.address + i) = value;
+ }
+ 
+-void *cpu_addr_from_fake(uvm_gpu_address_t fake_gpu_addr)
++static void *cpu_addr_from_fake(uvm_gpu_address_t fake_gpu_addr)
+ {
+     if (fake_gpu_addr.is_virtual)
+         return (void*)fake_gpu_addr.address;
+@@ -69,16 +69,16 @@
+     memcpy(cpu_addr_from_fake(dst), cpu_addr_from_fake(src), size);
+ }
+ 
+-void fake_wait_for_idle(uvm_push_t *push)
+-{
+-}
+-
+-void fake_noop(uvm_push_t *push, NvU32 size)
++static void fake_wait_for_idle(uvm_push_t *push)
++{
++}
++
++static void fake_noop(uvm_push_t *push, NvU32 size)
+ {
+     push->next += size / 4;
+ }
+ 
+-void fake_membar(uvm_push_t *push)
++static void fake_membar(uvm_push_t *push)
+ {
+ }
+ 
+@@ -304,7 +304,7 @@
+     return uvm_page_tree_get_entry(tree, page_size, start, UVM_PMM_ALLOC_FLAGS_NONE, single);
+ }
+ 
+-NV_STATUS test_page_tree_alloc_table(uvm_page_tree_t *tree, NvU32 page_size,
++static NV_STATUS test_page_tree_alloc_table(uvm_page_tree_t *tree, NvU32 page_size,
+         uvm_page_table_range_t *single, uvm_page_table_range_t *children)
+ {
+     return uvm_page_tree_alloc_table(tree, page_size, UVM_PMM_ALLOC_FLAGS_NONE, single, children);
+--- a/nvidia-uvm/uvm8_pascal_mmu.c
++++ b/nvidia-uvm/uvm8_pascal_mmu.c
+@@ -35,6 +35,7 @@
+ #include "uvm8_forward_decl.h"
+ #include "uvm8_gpu.h"
+ #include "uvm8_mmu.h"
++#include "uvm8_hal.h"
+ #include "uvm8_push_macros.h"
+ #include "hwref/pascal/gp100/dev_fb.h"
+ #include "hwref/pascal/gp100/dev_mmu.h"
+@@ -168,7 +169,7 @@
+ 
+ static NvU32 index_bits_pascal(NvU32 depth, NvU32 page_size)
+ {
+-    const static NvU32 bit_widths[] = {2, 9, 9, 8};
++    static const NvU32 bit_widths[] = {2, 9, 9, 8};
+     // some code paths keep on querying this until they get a 0, meaning only the page offset remains.
+     UVM_ASSERT(depth < 5);
+     if (depth < 4) {
+--- a/nvidia-uvm/uvm8_perf_prefetch.c
++++ b/nvidia-uvm/uvm8_perf_prefetch.c
+@@ -28,6 +28,7 @@
+ #include "uvm8_kvmalloc.h"
+ #include "uvm8_va_block.h"
+ #include "uvm8_va_range.h"
++#include "uvm8_test.h"
+ 
+ // Global cache to allocate the per-VA block prefetch detection structures
+ static struct kmem_cache *g_prefetch_info_cache __read_mostly;
+--- a/nvidia-uvm/uvm8_perf_thrashing.c
++++ b/nvidia-uvm/uvm8_perf_thrashing.c
+@@ -29,6 +29,7 @@
+ #include "uvm8_va_range.h"
+ #include "uvm8_kvmalloc.h"
+ #include "uvm8_tools.h"
++#include "uvm8_test.h"
+ 
+ // Number of bits for page-granularity time stamps. Currently we ignore the first 6 bits
+ // of the timestamp (i.e. we have 64ns resolution, which is good enough)
+--- a/nvidia-uvm/uvm8_pmm_gpu.c
++++ b/nvidia-uvm/uvm8_pmm_gpu.c
+@@ -209,7 +209,7 @@
+     // Array of all child subchunks
+     // TODO: Bug 1765461: Can the array be inlined? It could save the parent
+     //       pointer.
+-    uvm_gpu_chunk_t *subchunks[0];
++    uvm_gpu_chunk_t *subchunks[];
+ };
+ 
+ typedef enum
+--- a/nvidia-uvm/uvm8_policy.c
++++ b/nvidia-uvm/uvm8_policy.c
+@@ -354,7 +354,7 @@
+     return accessed_by_set(va_space, params->requestedBase, params->length, &params->accessedByUuid, false);
+ }
+ 
+-NV_STATUS va_block_set_read_duplication_locked(uvm_va_block_t *va_block,
++static NV_STATUS va_block_set_read_duplication_locked(uvm_va_block_t *va_block,
+                                                uvm_va_block_retry_t *va_block_retry,
+                                                uvm_va_block_context_t *va_block_context)
+ {
+--- a/nvidia-uvm/uvm8_push_test.c
++++ b/nvidia-uvm/uvm8_push_test.c
+@@ -355,7 +355,7 @@
+ //
+ // Starting more than a single push is not safe to do outside of a test as if multiple threads tried doing so,
+ // it could easily deadlock.
+-NV_STATUS test_push_interleaving(uvm_va_space_t *va_space)
++static NV_STATUS test_push_interleaving(uvm_va_space_t *va_space)
+ {
+     NV_STATUS status;
+     uvm_gpu_t *gpu;
+@@ -584,7 +584,7 @@
+     NvU64 timestamp;
+ } timestamp_test_t;
+ 
+-void timestamp_on_complete(void *void_data)
++static void timestamp_on_complete(void *void_data)
+ {
+     timestamp_test_t *data = (timestamp_test_t *)void_data;
+ 
+--- a/nvidia-uvm/uvm8_pushbuffer.c
++++ b/nvidia-uvm/uvm8_pushbuffer.c
+@@ -109,11 +109,6 @@
+     return status;
+ }
+ 
+-NvLength uvm_pushbuffer_get_size(uvm_pushbuffer_t *pushbuffer)
+-{
+-    return pushbuffer->memory->size;
+-}
+-
+ static uvm_pushbuffer_chunk_t *get_chunk_in_mask(uvm_pushbuffer_t *pushbuffer, unsigned long *mask)
+ {
+     NvU32 index = find_first_bit(mask, UVM_PUSHBUFFER_CHUNKS);
+@@ -208,11 +203,6 @@
+     UVM_ASSERT(((NvU64)push_start) % sizeof(NvU32) == 0);
+ 
+     return (NvU32*)push_start;
+-}
+-
+-void uvm_pushbuffer_update_progress(uvm_pushbuffer_t *pushbuffer)
+-{
+-    uvm_channel_manager_update_progress(pushbuffer->channel_manager);
+ }
+ 
+ static NV_STATUS claim_chunk(uvm_pushbuffer_t *pushbuffer, uvm_push_t *push, uvm_pushbuffer_chunk_t **chunk_out)
+--- a/nvidia-uvm/uvm8_range_group.c
++++ b/nvidia-uvm/uvm8_range_group.c
+@@ -29,6 +29,7 @@
+ #include "uvm_ioctl.h"
+ #include "uvmtypes.h"
+ #include "uvm8_api.h"
++#include "uvm8_test.h"
+ 
+ static struct kmem_cache *g_uvm_range_group_cache __read_mostly;
+ static struct kmem_cache *g_uvm_range_group_range_cache __read_mostly;
+@@ -506,13 +507,13 @@
+     return container_of(node, uvm_range_group_range_t, node);
+ }
+ 
+-uvm_range_group_range_t *uvm_range_group_range_prev(uvm_va_space_t *va_space, uvm_range_group_range_t *range)
++static uvm_range_group_range_t *range_group_range_prev(uvm_va_space_t *va_space, uvm_range_group_range_t *range)
+ {
+     uvm_range_tree_node_t *node = uvm_range_tree_prev(&va_space->range_group_ranges, &range->node);
+     return range_group_range_container(node);
+ }
+ 
+-uvm_range_group_range_t *uvm_range_group_range_next(uvm_va_space_t *va_space, uvm_range_group_range_t *range)
++static uvm_range_group_range_t *range_group_range_next(uvm_va_space_t *va_space, uvm_range_group_range_t *range)
+ {
+     uvm_range_tree_node_t *node = uvm_range_tree_next(&va_space->range_group_ranges, &range->node);
+     return range_group_range_container(node);
+@@ -598,13 +599,13 @@
+     status = uvm_range_tree_add(&va_space->range_group_ranges, &new_rgr->node);
+     UVM_ASSERT(status == NV_OK);
+ 
+-    prev = uvm_range_group_range_prev(va_space, new_rgr);
++    prev = range_group_range_prev(va_space, new_rgr);
+     if (prev != NULL && prev->node.end + 1 == new_rgr->node.start && prev->range_group == new_rgr->range_group) {
+         uvm_range_tree_merge_prev(&va_space->range_group_ranges, &new_rgr->node);
+         uvm_range_group_range_destroy(prev);
+     }
+ 
+-    next = uvm_range_group_range_next(va_space, new_rgr);
++    next = range_group_range_next(va_space, new_rgr);
+     if (next != NULL && next->node.start - 1 == new_rgr->node.end && next->range_group == new_rgr->range_group) {
+         uvm_range_tree_merge_next(&va_space->range_group_ranges, &new_rgr->node);
+         uvm_range_group_range_destroy(next);
+@@ -664,7 +665,7 @@
+     return range_group_range_container(node);
+ }
+ 
+-void range_group_range_iter_advance(uvm_range_group_range_iter_t *iter, NvU64 end)
++static void range_group_range_iter_advance(uvm_range_group_range_iter_t *iter, NvU64 end)
+ {
+     if (iter->node == NULL) {
+         iter->end = end;
+@@ -782,7 +783,7 @@
+ 
+         if (next) {
+             params->range_group_range_end = next->node.start - 1;
+-            prev = uvm_range_group_range_prev(va_space, next);
++            prev = range_group_range_prev(va_space, next);
+         }
+         else {
+             params->range_group_range_end = ULLONG_MAX;
+--- a/nvidia-uvm/uvm8_tools.c
++++ b/nvidia-uvm/uvm8_tools.c
+@@ -23,6 +23,7 @@
+ #include "uvm_common.h"
+ #include "uvm8_gpu.h"
+ #include "uvm8_tools.h"
++#include "uvm8_tools_init.h"
+ #include "uvm8_va_space.h"
+ #include "uvm8_init.h"
+ #include "uvm8_api.h"
+@@ -251,7 +252,7 @@
+     }
+ 
+     nv_mmap_read_lock(current->mm);
+-    ret = NV_GET_USER_PAGES(user_va, num_pages, 1, 0, *pages, vmas);
++    ret = NV_GET_USER_PAGES(user_va, num_pages, FOLL_WRITE, *pages, vmas);
+     nv_mmap_read_unlock(current->mm);
+     if (ret != num_pages) {
+         status = NV_ERR_INVALID_ARGUMENT;
+--- a/nvidia-uvm/uvm8_tracker_test.c
++++ b/nvidia-uvm/uvm8_tracker_test.c
+@@ -225,7 +225,7 @@
+     return status;
+ }
+ 
+-NV_STATUS test_tracker_overwrite(uvm_va_space_t *va_space)
++static NV_STATUS test_tracker_overwrite(uvm_va_space_t *va_space)
+ {
+     uvm_gpu_t *gpu;
+     uvm_channel_t *channel;
+@@ -313,7 +313,7 @@
+     return status;
+ }
+ 
+-NV_STATUS test_tracker_add_tracker(uvm_va_space_t *va_space)
++static NV_STATUS test_tracker_add_tracker(uvm_va_space_t *va_space)
+ {
+     uvm_gpu_t *gpu;
+     uvm_channel_t *channel;
+--- a/nvidia-uvm/uvm8_user_channel.c
++++ b/nvidia-uvm/uvm8_user_channel.c
+@@ -36,6 +36,7 @@
+ #include "uvm8_map_external.h"
+ #include "uvm8_init.h"
+ #include "nv_uvm_interface.h"
++#include "uvm8_test.h"
+ 
+ #include <linux/sort.h>
+ 
+--- a/nvidia-uvm/uvm8_va_block.c
++++ b/nvidia-uvm/uvm8_va_block.c
+@@ -6521,6 +6521,7 @@
+     uvm_processor_mask_and(allowed_mask, allowed_mask, &va_space->can_access[id]);
+ }
+ 
++static
+ NV_STATUS block_map(uvm_va_block_t *va_block,
+                     uvm_va_block_context_t *va_block_context,
+                     uvm_processor_id_t id,
+--- a/nvidia-uvm/uvm8_va_range.c
++++ b/nvidia-uvm/uvm8_va_range.c
+@@ -559,7 +559,7 @@
+     }
+ }
+ 
+-void uvm_va_range_remove_gpu_va_space_managed(uvm_va_range_t *va_range, uvm_gpu_va_space_t *gpu_va_space)
++static void range_remove_gpu_va_space_managed(uvm_va_range_t *va_range, uvm_gpu_va_space_t *gpu_va_space)
+ {
+     uvm_va_block_t *va_block;
+     uvm_va_space_t *va_space = va_range->va_space;
+@@ -585,7 +585,7 @@
+ {
+     switch (va_range->type) {
+         case UVM_VA_RANGE_TYPE_MANAGED:
+-            uvm_va_range_remove_gpu_va_space_managed(va_range, gpu_va_space);
++            range_remove_gpu_va_space_managed(va_range, gpu_va_space);
+             break;
+         case UVM_VA_RANGE_TYPE_EXTERNAL:
+             // This function does nothing if the GPU has no mappings in the VA
+@@ -1550,7 +1550,7 @@
+ 
+ NV_STATUS uvm_va_range_check_logical_permissions(uvm_va_range_t *va_range,
+                                                  uvm_processor_id_t processor_id,
+-                                                 uvm_fault_type_t access_type,
++                                                 uvm_fault_access_type_t access_type,
+                                                  bool allow_migration)
+ {
+     // CPU permissions are checked later by block_map_cpu_page.
+--- a/nvidia-uvm/uvm8_va_range.h
++++ b/nvidia-uvm/uvm8_va_range.h
+@@ -786,7 +786,7 @@
+ //                              by UvmPreventMigrationRangeGroups.
+ NV_STATUS uvm_va_range_check_logical_permissions(uvm_va_range_t *va_range,
+                                                  uvm_processor_id_t processor_id,
+-                                                 uvm_fault_type_t access_type,
++                                                 uvm_fault_access_type_t access_type,
+                                                  bool allow_migration);
+ 
+ NV_STATUS uvm8_test_va_range_info(UVM_TEST_VA_RANGE_INFO_PARAMS *params, struct file *filp);
+--- a/nvidia-uvm/uvm8_va_space.c
++++ b/nvidia-uvm/uvm8_va_space.c
+@@ -21,6 +21,7 @@
+ 
+ *******************************************************************************/
+ 
++#include "uvm8_api.h"
+ #include "uvm8_va_space.h"
+ #include "uvm8_va_range.h"
+ #include "uvm8_lock.h"
+@@ -31,6 +32,7 @@
+ #include "uvm8_tools.h"
+ #include "uvm8_hal.h"
+ #include "uvm8_map_external.h"
++#include "uvm8_test.h"
+ #include "uvm_common.h"
+ #include "nv_uvm_interface.h"
+ #include "nv-kthread-q.h"
+--- a/nvidia-uvm/uvm8_volta_access_counter_buffer.c
++++ b/nvidia-uvm/uvm8_volta_access_counter_buffer.c
+@@ -23,6 +23,7 @@
+ 
+ #include "uvm_linux.h"
+ #include "uvm8_gpu.h"
++#include "uvm8_hal.h"
+ #include "clc365.h"
+ #include "uvm8_volta_fault_buffer.h"
+ 
+--- a/nvidia-uvm/uvm8_volta_fault_buffer.c
++++ b/nvidia-uvm/uvm8_volta_fault_buffer.c
+@@ -351,7 +351,7 @@
+     return fault_entry;
+ }
+ 
+-void parse_fault_entry_common(uvm_gpu_t *gpu, NvU32 *fault_entry, uvm_fault_buffer_entry_t *buffer_entry)
++static void parse_fault_entry_common(uvm_gpu_t *gpu, NvU32 *fault_entry, uvm_fault_buffer_entry_t *buffer_entry)
+ {
+     NV_STATUS status;
+     NvU64 addr_hi, addr_lo;

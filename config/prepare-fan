@@ -1,0 +1,4 @@
+#!/bin/sh
+if [ ! -d /sys/module/gf117_fan_telemetry ]; then
+ exec /sbin/insmod /opt/gf117-nvidia390/modules/gf117_fan_telemetry.ko
+fi

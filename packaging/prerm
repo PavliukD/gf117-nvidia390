@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+case " $(cat /proc/cmdline) " in
+ *' gf117.desktop=1 '*) echo 'Boot a standard/fallback kernel before removing or upgrading this driver.' >&2; exit 1;;
+esac
+if [ -f /var/lib/gf117-package/configured.json ]; then
+ /usr/sbin/gf117-driver remove-config
+fi

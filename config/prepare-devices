@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+for name in nvidia nvidia-uvm nvidia-modeset nvidia-drm; do
+    sysname=$(echo "$name" | tr '-' '_')
+    if [ ! -d /sys/module/$sysname ]; then
+        case "$name" in
+            nvidia-drm) insmod /opt/gf117-nvidia390/modules/$name.ko modeset=1 ;;
+            *) insmod /opt/gf117-nvidia390/modules/$name.ko ;;
+        esac
+    fi
+done
+for pair in 'nvidia0 0' 'nvidiactl 255' 'nvidia-modeset 254'; do
+    set -- $pair
+    [ -c /dev/$1 ] || mknod /dev/$1 c 195 "$2"
+    chmod 666 /dev/$1
+done
+major=$(awk '$2=="nvidia-uvm" {print $1}' /proc/devices)
+case "$major" in ''|*[!0-9]*) exit 1;; esac
+[ -c /dev/nvidia-uvm ] || mknod /dev/nvidia-uvm c "$major" 0
+chmod 666 /dev/nvidia-uvm

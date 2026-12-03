@@ -1,0 +1,10 @@
+#!/bin/sh
+case "$1" in prereqs) echo udev; exit 0;; esac
+case " $(cat /proc/cmdline) " in
+ *' gf117.desktop=1 '*)
+   modprobe nvidia
+   modprobe nvidia-uvm
+   modprobe nvidia-modeset
+   modprobe nvidia-drm modeset=1
+   ;;
+esac

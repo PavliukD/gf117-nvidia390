@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+if [ -d /opt/gf117-nvidia390 ] && [ ! -f /opt/gf117-nvidia390/packaged-release.json ]; then
+ echo 'Existing unmanaged/private driver detected. No automatic migration or overwrite is performed.' >&2
+ exit 1
+fi
+if [ -f /var/lib/gf117-package/configured.json ]; then
+ echo 'Remove package configuration from a fallback boot before upgrading this exact-kernel package.' >&2
+ exit 1
+fi

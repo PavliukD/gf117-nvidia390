@@ -1,0 +1,13 @@
+[Unit]
+Description=Prepare NVIDIA devices for dedicated GF117 desktop boot
+ConditionKernelCommandLine=gf117.desktop=1
+Before=lightdm.service
+After=systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/gf117-nvidia390/bin/prepare-devices
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
